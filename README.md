@@ -12,7 +12,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - A Turkish search term is also searched in its ASCII spelling (`Köse` → `Kose`, `Bilgisayarlı` → `Bilgisayarli`) and the hits are merged, since many mails spell names without Turkish letters
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
 - `lookup_contact`: finds an address by (part of) a name, accent-insensitive (`sahin` finds `Şahin`), from the From/To/Cc of the latest ~2000 mails in INBOX and Sent, most frequent first. Cached for an hour per server process
-- `get_thread`: the whole conversation around a message, found through `Message-ID`, `In-Reply-To` and `References` in INBOX, Sent and Drafts, oldest first (uid, folder, from, date, subject)
+- `get_thread`: the whole conversation around a message, found through `Message-ID`, `In-Reply-To` and `References` in every folder except Trash and Junk (so replies the sorter filed under `Dersler` or `Duyurular.*` are included), oldest first (uid, folder, from, date, subject)
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
 - `mark_as_read`, `save_draft`, `update_draft`, `delete_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set

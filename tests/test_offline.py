@@ -808,3 +808,37 @@ def test_get_thread_without_headers_returns_the_message(box):
 def test_get_thread_unknown_uid(box):
     with pytest.raises(MailError, match="No message"):
         box.get_thread("999")
+
+
+def test_get_thread_finds_replies_filed_in_other_folders(box):
+    box.fake.boxes["Duyurular.Bölüm"] = {}
+    box.fake.boxes["Trash"] = {}
+    box.fake.specials["Trash"] = "\\Trash"
+    mine = box.fake.add("Sent", _mail("Ödev sorusu", frm="ogrenci@itu.edu.tr", msgid="<q@itu.edu.tr>",
+                                      date="Mon, 30 Nov 2026 09:00:00 +0300"))
+    # The sorter filed the instructor's answer away from INBOX.
+    answer = box.fake.add("Duyurular.Bölüm", _mail("Re: Ödev sorusu", msgid="<a@itu.edu.tr>", in_reply_to="<q@itu.edu.tr>",
+                                                   date="Tue, 01 Dec 2026 10:00:00 +0300"))
+    box.fake.add("Trash", _mail("Re: Ödev sorusu", msgid="<t@itu.edu.tr>", in_reply_to="<q@itu.edu.tr>"))
+    result = box.get_thread(mine, folder="Sent")
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [("Sent", mine), ("Duyurular.Bölüm", answer)]
+    selected = {c[1] for c in box.fake.calls if c[0] == "SELECT"}
+    assert "Trash" not in selected and "Dersler" not in selected
+
+
+def test_get_thread_can_start_in_trash(box):
+    box.fake.boxes["Trash"] = {}
+    box.fake.specials["Trash"] = "\\Trash"
+    root = box.fake.add("INBOX", _mail("Soru", msgid="<q@itu.edu.tr>"))
+    gone = box.fake.add("Trash", _mail("Re: Soru", msgid="<a@itu.edu.tr>", in_reply_to="<q@itu.edu.tr>",
+                                       date="Tue, 01 Dec 2026 10:00:00 +0300"))
+    result = box.get_thread(gone, folder="Trash")
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [("INBOX", root), ("Trash", gone)]
+
+
+def test_get_thread_combines_ids_into_one_search_per_folder(box):
+    box.fake.add("INBOX", _mail("X", msgid="<x@itu.edu.tr>", references="<a@itu.edu.tr> <b@itu.edu.tr> <c@itu.edu.tr>"))
+    box.get_thread("1")
+    searches = [c for c in box.fake.calls if c[0] == "SEARCH" and c[1] == "INBOX"]
+    assert len(searches) == 1  # 4 known ids, one SEARCH; nothing new turns up
+    assert searches[0][2].count("OR") == 11

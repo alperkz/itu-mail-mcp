@@ -42,6 +42,11 @@ CONTACT_CACHE_SECONDS = 3600
 # get_thread follows reply links at most this many hops and stops past this many Message-IDs.
 THREAD_MAX_ROUNDS = 4
 THREAD_MAX_IDS = 200
+# Message-IDs combined into one OR search; keeps each SEARCH command a sensible length.
+THREAD_IDS_PER_SEARCH = 20
+# Folders whose mail is not part of a live conversation: get_thread skips them.
+NON_MAIL_FLAGS = {"\\Trash", "\\Junk", "\\Noselect", "\\NonExistent"}
+NON_MAIL_NAMES = {"trash", "junk", "junk e-mail", "spam", "deleted messages"}
 
 
 class MailError(RuntimeError):
@@ -98,6 +103,15 @@ def fold_for_match(value: str) -> str:
     """Accent- and case-insensitive form for matching names: "Şahin" and "SAHİN" -> "sahin"."""
     value = unicodedata.normalize("NFKD", turkish_to_ascii(value))
     return "".join(c for c in value if not unicodedata.combining(c)).casefold()
+
+
+def _any_of(alternatives: list[list[str]]) -> list[str]:
+    """IMAP SEARCH criteria matching any of `alternatives` (prefix OR, nested)."""
+    if not alternatives:
+        raise ValueError("no alternatives")
+    if len(alternatives) == 1:
+        return list(alternatives[0])
+    return ["OR", *alternatives[0], *_any_of(alternatives[1:])]
 
 
 def _quote(value: str) -> str:
@@ -1053,13 +1067,21 @@ class MailClient:
             links[uid] = (own.group() if own else None, related)
         return links
 
+    def _conversation_folders(self, conn: imaplib.IMAP4_SSL) -> list[str]:
+        """Selectable folders that hold real mail: everything except Trash and Junk."""
+        return [
+            f["name"] for f in self._folder_index(conn).values()
+            if not NON_MAIL_FLAGS & set(f["flags"]) and f["name"].casefold() not in NON_MAIL_NAMES
+        ]
+
     def get_thread(self, uid: str, folder: str = "INBOX") -> dict[str, Any]:
         if not uid.isdigit():
             raise MailError("uid must be numeric.")
         with self.connect() as conn:
-            folders = list(dict.fromkeys([
-                folder, "INBOX", self._special_folder(conn, "\\Sent", "Sent"), self._drafts_folder(conn),
-            ]))
+            others = self._conversation_folders(conn)
+            preferred = ["INBOX", self._special_folder(conn, "\\Sent", "Sent"), self._drafts_folder(conn)]
+            # The starting folder is always searched, even if it is Trash or Junk.
+            folders = list(dict.fromkeys([folder, *(f for f in preferred if f in others), *others]))
             self._select(conn, folder)
             start = self._thread_links(conn, [uid])
             if uid not in start:
@@ -1068,27 +1090,33 @@ class MailClient:
             ids = ({own} if own else set()) | related
             found: dict[str, set[str]] = {name: set() for name in folders}
             found[folder].add(uid)
+            skipped: list[str] = []
 
             # Anything whose Message-ID, In-Reply-To or References names a known id is in the
             # thread; its own links can reveal more ids (e.g. a reply that only cites its parent).
             searched: set[str] = set()
             for _ in range(THREAD_MAX_ROUNDS):
-                pending = ids - searched
+                pending = sorted(ids - searched)
                 if not pending or len(searched) >= THREAD_MAX_IDS:
                     break
-                searched |= pending
+                searched.update(pending)
                 for name in folders:
+                    if name in skipped:
+                        continue
                     try:
                         self._select(conn, name)
                     except MailError:
+                        skipped.append(name)
                         continue
                     hits: set[str] = set()
-                    for message_id in sorted(pending):
-                        q = _quote(message_id)
-                        hits.update(self._search_uids(conn, [
-                            "OR", "HEADER", "Message-ID", q,
-                            "OR", "HEADER", "In-Reply-To", q, "HEADER", "References", q,
-                        ], None))
+                    for i in range(0, len(pending), THREAD_IDS_PER_SEARCH):
+                        alternatives = []
+                        for message_id in pending[i : i + THREAD_IDS_PER_SEARCH]:
+                            q = _quote(message_id)
+                            alternatives += [
+                                ["HEADER", "Message-ID", q], ["HEADER", "In-Reply-To", q], ["HEADER", "References", q],
+                            ]
+                        hits.update(self._search_uids(conn, _any_of(alternatives), None))
                     new = sorted(hits - found[name], key=int)
                     found[name].update(new)
                     for linked_id, linked in self._thread_links(conn, new).values():
@@ -1109,6 +1137,8 @@ class MailClient:
                     })
         messages.sort(key=lambda m: _date_key(m["date"]))
         result: dict[str, Any] = {"uid": uid, "folder": folder, "count": len(messages), "messages": messages}
+        if skipped:
+            result["skipped_folders"] = skipped
         if not ids:
             result["note"] = "This message has no Message-ID or reply headers, so no thread could be followed."
         return result
