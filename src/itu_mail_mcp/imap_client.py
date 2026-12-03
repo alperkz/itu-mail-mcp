@@ -7,6 +7,7 @@ import email
 import email.header
 import email.utils
 import imaplib
+import json
 import mimetypes
 import os
 import re
@@ -50,6 +51,8 @@ ATTACHMENT_SCAN_LIMIT = 500
 ATTACHMENT_FETCH_BATCH = 100
 # search_messages runs one search per from/to combination; this caps how many.
 MAX_SEARCH_ALTERNATIVES = 12
+# trash_message remembers where this many trashed mails came from, for untrash_message.
+TRASH_ORIGINS_MAX = 5000
 # Message-IDs combined into one OR search; keeps each SEARCH command a sensible length.
 THREAD_IDS_PER_SEARCH = 20
 # Folders whose mail is not part of a live conversation: get_thread skips them.
@@ -1027,6 +1030,112 @@ class MailClient:
                 else:
                     raise MailError("Server supports neither MOVE nor UIDPLUS; cannot move safely.")
         return {"from": source, "to": destination, "moved": found, "not_found": missing}
+
+    # ------------------------------------------------------------- trash
+
+    def _trash_folder(self, conn: imaplib.IMAP4_SSL) -> str:
+        folders = self._folder_index(conn)
+        name = next((f["name"] for f in folders.values() if "\\Trash" in f["flags"]), None)
+        if name is None:
+            name = next((f for f in folders if f.casefold() == "trash"), None)
+        if name is None:
+            raise MailError("No Trash folder found on the server.")
+        return name
+
+    def _message_ids(self, conn: imaplib.IMAP4_SSL, uids: list[str]) -> dict[str, str]:
+        """uid -> Message-ID in the selected folder (mail without one is left out)."""
+        return {uid: own for uid, (own, _) in self._thread_links(conn, uids).items() if own}
+
+    def _origins_path(self) -> Path:
+        return self.state_dir / "trash_origins.json"
+
+    def _load_origins(self) -> dict[str, str]:
+        try:
+            data = json.loads(self._origins_path().read_text())
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_origins(self, origins: dict[str, str]) -> None:
+        if len(origins) > TRASH_ORIGINS_MAX:  # dicts keep insertion order: drop the oldest
+            origins = dict(list(origins.items())[-TRASH_ORIGINS_MAX:])
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self._origins_path().with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(origins, handle, ensure_ascii=False)
+        os.replace(tmp, self._origins_path())
+
+    def trash_messages(self, uids: list[str], folder: str = "INBOX") -> dict[str, Any]:
+        """Move mail to Trash (never deletes) and remember where it came from."""
+        if not uids or not all(uid.isdigit() for uid in uids):
+            raise MailError("uids must be a non-empty list of numeric UIDs.")
+        with self.connect() as conn:
+            trash = self._trash_folder(conn)
+            if folder == trash:
+                raise MailError(f"These messages are already in {trash!r}.")
+            self._select(conn, folder)
+            ids = self._message_ids(conn, uids)
+        result = self.move_messages(uids, folder, trash)
+        origins = self._load_origins()
+        for uid in result["moved"]:
+            if uid in ids:
+                origins.pop(ids[uid], None)
+                origins[ids[uid]] = folder
+        self._save_origins(origins)
+        return {
+            "from": folder,
+            "to": trash,
+            "trashed": result["moved"],
+            "not_found": result["not_found"],
+            "note": "Moved to Trash, not deleted; untrash_message puts them back. Their uids in Trash are new.",
+        }
+
+    def untrash_messages(self, uids: list[str], destination: str | None = None) -> dict[str, Any]:
+        """Move mail out of Trash, to where trash_message took it from (or `destination`)."""
+        if not uids or not all(uid.isdigit() for uid in uids):
+            raise MailError("uids must be a non-empty list of numeric UIDs.")
+        with self.connect() as conn:
+            trash = self._trash_folder(conn)
+            self._select(conn, trash)
+            present = set(self._search_uids(conn, ["UID", ",".join(uids)], None))
+            ids = self._message_ids(conn, [u for u in uids if u in present])
+        origins = self._load_origins()
+        groups: dict[str, list[str]] = {}
+        unknown: list[str] = []
+        for uid in uids:
+            if uid not in present:
+                continue
+            target = destination or origins.get(ids.get(uid, ""))
+            if target:
+                groups.setdefault(target, []).append(uid)
+            else:
+                unknown.append(uid)
+        restored: dict[str, list[str]] = {}
+        failed: dict[str, str] = {}
+        for target, group in groups.items():
+            try:
+                moved = self.move_messages(group, trash, target)["moved"]
+            except MailError as exc:
+                failed[target] = str(exc)
+                continue
+            restored[target] = moved
+            for uid in moved:
+                origins.pop(ids.get(uid, ""), None)
+        self._save_origins(origins)
+        result: dict[str, Any] = {
+            "restored": restored,
+            "not_found": [u for u in uids if u not in present],
+        }
+        if unknown:
+            result["unknown_origin"] = unknown
+            result["note"] = (
+                "Where these came from is not known (trashed elsewhere or without a Message-ID); "
+                "pass destination to move them."
+            )
+        if failed:
+            result["failed"] = failed
+        return result
 
     def set_read(self, uids: list[str], read: bool = True, folder: str = "INBOX") -> dict[str, Any]:
         if not uids or not all(uid.isdigit() for uid in uids):
