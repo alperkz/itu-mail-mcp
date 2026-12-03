@@ -333,3 +333,42 @@ def test_server_turns_connection_errors_into_error_dict():
         raise TimeoutError("timed out")
 
     assert "timed out" in server._run(boom)["error"]
+
+
+# ------------------------------------------------------------ draft attachments
+
+
+def test_save_draft_attaches_files_with_turkish_names(drafts, tmp_path, monkeypatch):
+    import unicodedata
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    nfd_name = unicodedata.normalize("NFD", "Ödev raporu – Şahin.pdf")  # as macOS stores it
+    (tmp_path / nfd_name).write_bytes(b"%PDF-1.4 rapor")
+    (tmp_path / "veri.bin").write_bytes(b"\x00\x01")
+    result = drafts.save_draft("a@example.edu", "Rapor", "Ekte.", attachments=[f"~/{nfd_name}", str(tmp_path / "veri.bin")])
+    msg = drafts.saved()
+    parts = list(msg.iter_attachments())
+    assert [p.get_filename() for p in parts] == ["Ödev raporu – Şahin.pdf", "veri.bin"]
+    assert [p.get_content_type() for p in parts] == ["application/pdf", "application/octet-stream"]
+    assert parts[0].get_payload(decode=True) == b"%PDF-1.4 rapor"
+    assert "filename*=utf-8''%C3%96dev" in drafts.conn.appended.decode().replace("\r\n ", " ").replace("*0*", "*")
+    assert msg.get_body(("plain",)).get_content().strip() == "Ekte."
+    assert result["attachments"] == [
+        {"filename": "Ödev raporu – Şahin.pdf", "size": 14, "content_type": "application/pdf"},
+        {"filename": "veri.bin", "size": 2, "content_type": "application/octet-stream"},
+    ]
+
+
+def test_save_draft_rejects_missing_attachment(drafts, tmp_path):
+    with pytest.raises(MailError, match="not found"):
+        drafts.save_draft("a@example.edu", "Konu", "Metin", attachments=[str(tmp_path / "yok.pdf")])
+    assert not [c for c in drafts.conn.calls if c[0] == "APPEND"]
+
+
+def test_save_draft_rejects_attachments_over_limit(drafts, tmp_path, monkeypatch):
+    monkeypatch.setattr(imap_client, "MAX_ATTACHMENT_BYTES", 10)
+    (tmp_path / "a.txt").write_bytes(b"123456")
+    (tmp_path / "b.txt").write_bytes(b"123456")
+    with pytest.raises(MailError, match="limit"):
+        drafts.save_draft("a@example.edu", "Konu", "Metin", attachments=[str(tmp_path / "a.txt"), str(tmp_path / "b.txt")])
+    assert not [c for c in drafts.conn.calls if c[0] == "APPEND"]
