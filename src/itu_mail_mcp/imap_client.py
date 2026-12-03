@@ -1297,6 +1297,92 @@ class MailClient:
 
     # ------------------------------------------------------------ threads
 
+    def list_drafts(self, limit: int = 20, resolve_replies: bool = True) -> dict[str, Any]:
+        """Drafts newest first, with recipients, attachments and the mail each one answers."""
+        limit = max(1, min(limit, 50))
+        with self.connect() as conn:
+            drafts = self._drafts_folder(conn)
+            self._select(conn, drafts)
+            uids = sorted(self._search_uids(conn, ["ALL"], None), key=int, reverse=True)
+            page = uids[:limit]
+            items: list[dict[str, Any]] = []
+            if page:
+                _, data = conn.uid(
+                    "FETCH", ",".join(page),
+                    "(UID BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE IN-REPLY-TO)])",
+                )
+                headers = {
+                    uid: email.message_from_bytes(literal, policy=policy.default)
+                    for meta, literal in _group_fetch(data)
+                    if (uid := _meta_value(meta, b"UID"))
+                }
+                _, data = conn.uid("FETCH", ",".join(page), "(UID BODYSTRUCTURE)")
+                structures = _bodystructures(data)
+                for uid in page:
+                    msg = headers.get(uid)
+                    if msg is None:
+                        continue
+                    parent = _MSG_ID_RE.search(_header(msg, "In-Reply-To"))
+                    in_reply_to = parent.group() if parent else None
+                    items.append({
+                        "uid": uid,
+                        "date": _iso_date(_header(msg, "Date")),
+                        "to": _header(msg, "To") or None,
+                        "cc": _header(msg, "Cc") or None,
+                        "subject": _header(msg, "Subject"),
+                        "attachments": [n or "(unnamed)" for n in _attachments_in(structures.get(uid))],
+                        "in_reply_to": in_reply_to,
+                    })
+            wanted = {d["in_reply_to"] for d in items if d["in_reply_to"]}
+            originals: dict[str, dict[str, Any]] = {}
+            if resolve_replies and wanted:
+                originals = self._find_by_message_id(conn, sorted(wanted), skip={drafts})
+        for draft in items:
+            message_id = draft.pop("in_reply_to")
+            if message_id is None:
+                draft["reply_to"] = None
+            elif message_id in originals:
+                draft["reply_to"] = originals[message_id]
+            elif not resolve_replies:
+                draft["reply_to"] = {"message_id": message_id}
+            else:
+                draft["reply_to"] = {"message_id": message_id, "found": False}
+        return {"folder": drafts, "total": len(uids), "drafts": items}
+
+    def _find_by_message_id(
+        self, conn: imaplib.IMAP4_SSL, message_ids: list[str], skip: set[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Message-ID -> {folder, uid, from, date, subject} of the first copy found."""
+        found: dict[str, dict[str, Any]] = {}
+        for name in self._conversation_folders(conn):
+            pending = [m for m in message_ids if m not in found]
+            if not pending:
+                break
+            if name in skip:
+                continue
+            try:
+                self._select(conn, name)
+            except MailError:
+                continue
+            uids: set[str] = set()
+            for i in range(0, len(pending), THREAD_IDS_PER_SEARCH):
+                chunk = pending[i : i + THREAD_IDS_PER_SEARCH]
+                uids.update(self._search_uids(conn, _any_of([["HEADER", "Message-ID", _quote(m)] for m in chunk]), None))
+            if not uids:
+                continue
+            ids = {u: own for u, (own, _) in self._thread_links(conn, sorted(uids, key=int)).items()}
+            for summary in self._fetch_summaries(conn, sorted(uids, key=int)):
+                own = ids.get(summary["uid"])
+                if own in pending and own not in found:
+                    found[own] = {
+                        "folder": name,
+                        "uid": summary["uid"],
+                        "from": summary["from"],
+                        "date": summary["date"],
+                        "subject": summary["subject"],
+                    }
+        return found
+
     def _thread_links(self, conn: imaplib.IMAP4_SSL, uids: list[str]) -> dict[str, tuple[str | None, set[str]]]:
         """uid -> (its Message-ID, Message-IDs it points to) in the selected folder."""
         if not uids:

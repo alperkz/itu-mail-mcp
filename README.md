@@ -14,6 +14,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
 - `lookup_contact`: finds an address by (part of) a name, accent-insensitive (`sahin` finds `Şahin`), from the From/To/Cc of the latest ~2000 mails in INBOX and Sent, most frequent first. Cached for an hour per server process
 - `get_thread`: the whole conversation around a message, found through `Message-ID`, `In-Reply-To` and `References` in every folder except Trash and Junk (so replies the sorter filed under `Dersler` or `Duyurular.*` are included), oldest first (uid, folder, from, date, subject)
+- `list_drafts`: drafts newest first with recipients, attachment names and the mail each one answers (looked up by `In-Reply-To` in every folder)
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
 - `mark_as_read`, `save_draft`, `update_draft`, `delete_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set

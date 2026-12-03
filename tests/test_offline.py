@@ -970,3 +970,43 @@ def test_bodystructure_with_literal_and_encoded_names():
     assert imap_client._attachments_in(structures["6"]) == []
     assert imap_client._decode_param({"name": "=?utf-8?B?bG9nby5wbmc=?="}, "name") == "logo.png"
     assert imap_client._decode_param({"filename*0": "uzun ", "filename*1": "ad.pdf"}, "filename") == "uzun ad.pdf"
+
+
+# ------------------------------------------------------------------- list_drafts
+
+
+def test_list_drafts_shows_recipients_attachments_and_answered_mail(box):
+    box.fake.boxes["Duyurular.Bölüm"] = {}
+    original = box.fake.add("Duyurular.Bölüm", _mail("Staj formu", msgid="<orig@itu.edu.tr>",
+                                                     date="Mon, 30 Nov 2026 09:00:00 +0300"))
+    new_mail = box.fake.add("Drafts", _mail("Yeni konu", frm="ogrenci@itu.edu.tr", to="hoca@itu.edu.tr",
+                                            date="Tue, 01 Dec 2026 09:00:00 +0300"), flags=["\\Draft"])
+    reply = box.fake.add("Drafts", _mail("Re: Staj formu", frm="ogrenci@itu.edu.tr", to="Hatice Köse <hatice@itu.edu.tr>",
+                                         cc="yusuf@itu.edu.tr", in_reply_to="<orig@itu.edu.tr>",
+                                         attachments=[("Ek-2 Şema.pdf", b"%PDF")]), flags=["\\Draft"])
+    orphan = box.fake.add("Drafts", _mail("Re: Silinen", frm="ogrenci@itu.edu.tr", to="x@itu.edu.tr",
+                                          in_reply_to="<gone@itu.edu.tr>"), flags=["\\Draft"])
+    result = box.list_drafts()
+    assert result["folder"] == "Drafts" and result["total"] == 3
+    by_uid = {d["uid"]: d for d in result["drafts"]}
+    assert [d["uid"] for d in result["drafts"]] == [orphan, reply, new_mail]
+    assert by_uid[reply]["attachments"] == ["Ek-2 Şema.pdf"]
+    assert by_uid[reply]["cc"] == "yusuf@itu.edu.tr"
+    assert by_uid[reply]["reply_to"] == {
+        "folder": "Duyurular.Bölüm", "uid": original, "from": "Hatice Köse <hatice@itu.edu.tr>",
+        "date": "2026-11-30T09:00:00+03:00", "subject": "Staj formu"}
+    assert by_uid[new_mail]["reply_to"] is None and by_uid[new_mail]["attachments"] == []
+    assert by_uid[orphan]["reply_to"] == {"message_id": "<gone@itu.edu.tr>", "found": False}
+
+
+def test_list_drafts_limit_and_no_lookup(box):
+    for i in range(3):
+        box.fake.add("Drafts", _mail(f"T{i}", in_reply_to="<x@itu.edu.tr>"), flags=["\\Draft"])
+    result = box.list_drafts(limit=2, resolve_replies=False)
+    assert result["total"] == 3 and len(result["drafts"]) == 2
+    assert result["drafts"][0]["reply_to"] == {"message_id": "<x@itu.edu.tr>"}
+    assert {c[1] for c in box.fake.calls if c[0] == "SELECT"} == {"Drafts"}
+
+
+def test_list_drafts_empty(box):
+    assert box.list_drafts() == {"folder": "Drafts", "total": 0, "drafts": []}
