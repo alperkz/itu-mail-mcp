@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import email
+import email.header
 import email.utils
 import imaplib
 import mimetypes
@@ -22,6 +23,7 @@ from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote_to_bytes
 
 from bs4 import BeautifulSoup
 
@@ -42,6 +44,12 @@ CONTACT_CACHE_SECONDS = 3600
 # get_thread follows reply links at most this many hops and stops past this many Message-IDs.
 THREAD_MAX_ROUNDS = 4
 THREAD_MAX_IDS = 200
+# search_messages with has_attachment/attachment_name reads the structure of at most this many
+# of the newest matches per folder (IMAP SEARCH cannot look at attachments itself).
+ATTACHMENT_SCAN_LIMIT = 500
+ATTACHMENT_FETCH_BATCH = 100
+# search_messages runs one search per from/to combination; this caps how many.
+MAX_SEARCH_ALTERNATIVES = 12
 # Message-IDs combined into one OR search; keeps each SEARCH command a sensible length.
 THREAD_IDS_PER_SEARCH = 20
 # Folders whose mail is not part of a live conversation: get_thread skips them.
@@ -118,6 +126,28 @@ def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _parse_size(value: str | int) -> int:
+    """Bytes from 2048, "500K", "5M", "1.5 MB" (K/M/G are powers of 1024)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        number, unit = float(value), ""
+    else:
+        match = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*([kmg]?)(?:i?b)?\s*", str(value), re.IGNORECASE)
+        if not match:
+            raise MailError(f"Sizes look like 2048, 500K or 5M; got {value!r}.")
+        number, unit = float(match.group(1).replace(",", ".")), match.group(2).lower()
+    size = int(number * {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit])
+    if size < 0:
+        raise MailError("Sizes must not be negative.")
+    return size
+
+
+def _as_list(value: str | list[str] | None) -> list[str]:
+    if value is None:
+        return []
+    values = [value] if isinstance(value, str) else list(value)
+    return [v for v in (v.strip() for v in values) if v]
+
+
 def _imap_date(value: str) -> str:
     try:
         parsed = date.fromisoformat(value)
@@ -169,6 +199,141 @@ def _group_fetch(data: list[Any]) -> list[tuple[bytes, bytes]]:
         elif isinstance(item, bytes) and records:
             records[-1][0] += b" " + item
     return [(meta, literal) for meta, literal in records]
+
+
+# ------------------------------------------------------------- BODYSTRUCTURE
+
+_TOKEN_RE = re.compile(rb'\s*(?:(\()|(\))|"((?:[^"\\]|\\.)*)"|([^\s()"]+))')
+
+
+def _tokenize(data: bytes) -> list[Any]:
+    """IMAP response tokens: "(" and ")" as bytes markers, strings as str, NIL as None."""
+    tokens: list[Any] = []
+    pos = 0
+    while pos < len(data):
+        match = _TOKEN_RE.match(data, pos)
+        if not match or match.end() == pos:
+            break
+        pos = match.end()
+        if match.group(1):
+            tokens.append(b"(")
+        elif match.group(2):
+            tokens.append(b")")
+        elif match.group(3) is not None:
+            raw = re.sub(rb"\\(.)", rb"\1", match.group(3))
+            tokens.append(raw.decode("utf-8", "replace"))
+        else:
+            atom = match.group(4).decode("utf-8", "replace")
+            tokens.append(None if atom.upper() == "NIL" else atom)
+    return tokens
+
+
+def _fetch_tokens(data: list[Any]) -> list[Any]:
+    """Tokens of a whole imaplib FETCH reply; literals ({n} + bytes) become strings."""
+    tokens: list[Any] = []
+    for item in data:
+        if isinstance(item, tuple):
+            tokens += _tokenize(re.sub(rb"\{\d+\}\s*$", b"", item[0]))
+            tokens.append(item[1].decode("utf-8", "replace"))
+        elif isinstance(item, bytes):
+            tokens += _tokenize(item)
+    return tokens
+
+
+def _nest(tokens: list[Any]) -> list[Any]:
+    root: list[Any] = []
+    stack = [root]
+    for token in tokens:
+        if token == b"(":
+            child: list[Any] = []
+            stack[-1].append(child)
+            stack.append(child)
+        elif token == b")":
+            if len(stack) > 1:
+                stack.pop()
+        else:
+            stack[-1].append(token)
+    return root
+
+
+def _bodystructures(data: list[Any]) -> dict[str, Any]:
+    """uid -> parsed BODYSTRUCTURE from a FETCH (UID BODYSTRUCTURE) reply."""
+    out: dict[str, Any] = {}
+    for item in _nest(_fetch_tokens(data)):
+        if not isinstance(item, list):
+            continue  # the message sequence number before each "(...)"
+        fields = {str(item[i]).upper(): item[i + 1] for i in range(0, len(item) - 1, 2) if isinstance(item[i], str)}
+        uid, structure = fields.get("UID"), fields.get("BODYSTRUCTURE")
+        if uid and isinstance(structure, list):
+            out[uid] = structure
+    return out
+
+
+def _decode_param(params: dict[str, str], key: str) -> str | None:
+    """A Content-Type/Disposition parameter, with RFC 2231 and RFC 2047 decoding."""
+    if key in params:
+        value = params[key]
+        try:
+            return str(email.header.make_header(email.header.decode_header(value)))
+        except (HeaderParseError, LookupError, ValueError):
+            return value
+    pieces = sorted(
+        (int(m.group(1) or 0), bool(m.group(2)), v)
+        for k, v in params.items()
+        if (m := re.fullmatch(re.escape(key) + r"(?:\*(\d+))?(\*)?", k)) and (m.group(1) or m.group(2))
+    )
+    if not pieces:
+        return None
+    if not any(encoded for _, encoded, _ in pieces):
+        return "".join(v for _, _, v in pieces)
+    joined = "".join(v for _, _, v in pieces)
+    charset, _, rest = joined.partition("'")
+    _, _, encoded_text = rest.partition("'")
+    try:
+        return unquote_to_bytes(encoded_text).decode(charset or "utf-8", "replace")
+    except LookupError:
+        return encoded_text
+
+
+def _param_dict(value: Any) -> dict[str, str]:
+    if not isinstance(value, list):
+        return {}
+    return {
+        str(value[i]).lower(): value[i + 1]
+        for i in range(0, len(value) - 1, 2)
+        if isinstance(value[i], str) and isinstance(value[i + 1], str)
+    }
+
+
+def _attachments_in(structure: Any) -> list[str | None]:
+    """File names (None when unnamed) of the attachments in a BODYSTRUCTURE."""
+    if not isinstance(structure, list) or not structure:
+        return []
+    if isinstance(structure[0], list):  # multipart: children first, then the subtype
+        found: list[str | None] = []
+        for child in structure:
+            if not isinstance(child, list):
+                break
+            found += _attachments_in(child)
+        return found
+    if len(structure) < 7 or not isinstance(structure[0], str):
+        return []
+    kind = f"{structure[0]}/{structure[1]}".lower()
+    type_params = _param_dict(structure[2])
+    disposition, disp_params = None, {}
+    for field in structure[7:]:
+        if (
+            isinstance(field, list) and len(field) == 2 and isinstance(field[0], str)
+            and field[0].lower() in {"attachment", "inline"} and (field[1] is None or isinstance(field[1], list))
+        ):
+            disposition, disp_params = field[0].lower(), _param_dict(field[1])
+            break
+    name = _decode_param(disp_params, "filename") or _decode_param(type_params, "name")
+    if disposition == "attachment" or kind == "message/rfc822":
+        return [name]
+    if disposition is None and name and not kind.startswith("text/"):
+        return [name]
+    return []
 
 
 def _meta_value(meta: bytes, key: bytes) -> str | None:
@@ -470,23 +635,78 @@ class MailClient:
         self,
         folder: str = "INBOX",
         text: str | None = None,
-        from_: str | None = None,
-        to: str | None = None,
+        from_: str | list[str] | None = None,
+        to: str | list[str] | None = None,
         subject: str | None = None,
         since: str | None = None,
         before: str | None = None,
         unread_only: bool = False,
         limit: int = 20,
+        *,
+        larger_than: str | int | None = None,
+        smaller_than: str | int | None = None,
+        has_attachment: bool | None = None,
+        attachment_name: str | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 100))
-        criteria: list[str] = []
+        base: list[str] = []
         if unread_only:
-            criteria.append("UNSEEN")
+            base.append("UNSEEN")
         if since:
-            criteria += ["SINCE", _imap_date(since)]
+            base += ["SINCE", _imap_date(since)]
         if before:
-            criteria += ["BEFORE", _imap_date(before)]
+            base += ["BEFORE", _imap_date(before)]
+        if larger_than is not None:
+            base += ["LARGER", str(_parse_size(larger_than))]
+        if smaller_than is not None:
+            base += ["SMALLER", str(_parse_size(smaller_than))]
 
+        senders, recipients = _as_list(from_) or [None], _as_list(to) or [None]
+        if len(senders) * len(recipients) > MAX_SEARCH_ALTERNATIVES:
+            raise MailError(
+                f"Too many from/to alternatives ({len(senders)} x {len(recipients)}); "
+                f"keep it to {MAX_SEARCH_ALTERNATIVES} combinations or fewer."
+            )
+        # Several senders or recipients mean OR: one search each, hits merged. Separate
+        # searches (not IMAP OR) keep the one-Turkish-literal-per-command rule workable.
+        searches: list[tuple[list[str], str | None]] = []
+        also_searched: list[str] = []
+        for sender in senders:
+            for recipient in recipients:
+                more, variant = self._field_searches(base, text, sender, recipient, subject)
+                searches += more
+                if variant and variant not in also_searched:
+                    also_searched.append(variant)
+
+        attachment_name = (attachment_name or "").strip() or None
+        if attachment_name and has_attachment is False:
+            raise MailError("attachment_name needs mail with attachments; drop has_attachment=false.")
+        attachments = (True if attachment_name else has_attachment, attachment_name)
+        if attachments == (None, None):
+            attachments = None
+
+        if folder == "*":
+            result = self._search_all_folders(searches, limit, attachments)
+        else:
+            with self.folder(folder) as conn:
+                uids = self._union_search(conn, searches)
+                scanned = None
+                if attachments:
+                    uids, scanned = self._filter_attachments(conn, uids, *attachments)
+                messages = self._fetch_summaries(conn, uids[:limit])
+            result = {"folder": folder, "total_matches": len(uids), "messages": messages}
+            if scanned:
+                result["attachment_scan"] = scanned
+        if also_searched:
+            result["also_searched"] = also_searched[0] if len(also_searched) == 1 else also_searched
+        return result
+
+    @staticmethod
+    def _field_searches(
+        base: list[str], text: str | None, from_: str | None, to: str | None, subject: str | None
+    ) -> tuple[list[tuple[list[str], str | None]], str | None]:
+        """The SEARCH commands for one set of text fields, plus the ASCII spelling tried."""
+        criteria = list(base)
         # imaplib sends at most one literal, and only at the end of the command,
         # so the single non-ASCII value (common with Turkish text) goes last.
         literal: str | None = None
@@ -516,22 +736,37 @@ class MailClient:
             criteria = ["ALL"]
         searches = [(criteria, literal)]
         if ascii_variant is not None:
-            base = criteria[:-1]  # still starts with CHARSET UTF-8, which is harmless
+            base_criteria = criteria[:-1]  # still starts with CHARSET UTF-8, which is harmless
             if ascii_variant.isascii():
-                searches.append(([*base, literal_key, _quote(ascii_variant)], None))
+                searches.append(([*base_criteria, literal_key, _quote(ascii_variant)], None))
             else:  # other non-ASCII letters remain (e.g. "é"): still needs a literal
-                searches.append(([*base, literal_key], ascii_variant))
+                searches.append(([*base_criteria, literal_key], ascii_variant))
+        return searches, ascii_variant
 
-        if folder == "*":
-            result = self._search_all_folders(searches, limit)
-        else:
-            with self.folder(folder) as conn:
-                uids = self._union_search(conn, searches)
-                messages = self._fetch_summaries(conn, uids[:limit])
-            result = {"folder": folder, "total_matches": len(uids), "messages": messages}
-        if ascii_variant is not None:
-            result["also_searched"] = ascii_variant
-        return result
+    def _filter_attachments(
+        self, conn: imaplib.IMAP4_SSL, uids: list[str], wanted: bool, name: str | None
+    ) -> tuple[list[str], dict[str, int] | None]:
+        """Keep the uids (newest first) whose attachments match. Reads BODYSTRUCTURE of at
+        most ATTACHMENT_SCAN_LIMIT of them; the second value reports a cut-off scan."""
+        scan = uids[:ATTACHMENT_SCAN_LIMIT]
+        needle = fold_for_match(name) if name else None
+        kept: list[str] = []
+        for start in range(0, len(scan), ATTACHMENT_FETCH_BATCH):
+            batch = scan[start : start + ATTACHMENT_FETCH_BATCH]
+            status, data = conn.uid("FETCH", ",".join(batch), "(UID BODYSTRUCTURE)")
+            if status != "OK":
+                raise MailError(f"Could not read message structure: {data}")
+            structures = _bodystructures(data)
+            for uid in batch:
+                names = _attachments_in(structures.get(uid))
+                if needle is not None:
+                    match = any(n and needle in fold_for_match(n) for n in names)
+                else:
+                    match = bool(names) == wanted
+                if match:
+                    kept.append(uid)
+        cut = {"scanned": len(scan), "candidates": len(uids)} if len(uids) > len(scan) else None
+        return kept, cut
 
     def _union_search(self, conn: imaplib.IMAP4_SSL, searches: list[tuple[list[str], str | None]]) -> list[str]:
         """UIDs matching any of the searches in the selected folder, newest first."""
@@ -540,10 +775,16 @@ class MailClient:
             uids.update(self._search_uids(conn, criteria, literal))
         return sorted(uids, key=int, reverse=True)
 
-    def _search_all_folders(self, searches: list[tuple[list[str], str | None]], limit: int) -> dict[str, Any]:
+    def _search_all_folders(
+        self,
+        searches: list[tuple[list[str], str | None]],
+        limit: int,
+        attachments: tuple[bool | None, str | None] | None = None,
+    ) -> dict[str, Any]:
         found: list[dict[str, Any]] = []
         per_folder: dict[str, int] = {}
         skipped: list[str] = []
+        cut_scans: dict[str, dict[str, int]] = {}
         with self.connect() as conn:
             folders = [
                 f["name"] for f in self._folder_index(conn).values()
@@ -553,6 +794,10 @@ class MailClient:
                 try:
                     self._select(conn, name)
                     uids = self._union_search(conn, searches)
+                    if attachments and uids:
+                        uids, cut = self._filter_attachments(conn, uids, *attachments)
+                        if cut:
+                            cut_scans[name] = cut
                 except (MailError, imaplib.IMAP4.error):
                     skipped.append(name)
                     continue
@@ -573,6 +818,8 @@ class MailClient:
         }
         if skipped:
             result["skipped_folders"] = skipped
+        if cut_scans:
+            result["attachment_scan"] = cut_scans
         return result
 
     def _fetch_message(self, conn: imaplib.IMAP4_SSL, uid: str) -> tuple[EmailMessage, list[str]]:

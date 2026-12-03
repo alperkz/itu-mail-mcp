@@ -72,18 +72,38 @@ def list_messages(
 def search_messages(
     folder: str = "INBOX",
     text: str | None = None,
-    from_address: str | None = None,
-    to_address: str | None = None,
+    from_address: str | list[str] | None = None,
+    to_address: str | list[str] | None = None,
     subject: str | None = None,
     since: str | None = None,
     before: str | None = None,
     unread_only: bool = False,
+    larger_than: str | int | None = None,
+    smaller_than: str | int | None = None,
+    has_attachment: bool | None = None,
+    attachment_name: str | None = None,
     limit: int = 20,
 ) -> Any:
-    """Search a folder. text matches headers and body. Dates are YYYY-MM-DD (since inclusive,
-    before exclusive). At most one text field may contain Turkish/non-ASCII characters;
-    that field is also searched in its ASCII spelling (Köse also finds Kose, Şahin finds
-    Sahin) and the hits are merged, so type names with their Turkish letters.
+    """Search a folder. All given conditions must hold (AND). text matches headers and
+    body. Dates are YYYY-MM-DD (since inclusive, before exclusive).
+
+    OR: from_address and to_address also take a list, meaning any of them
+    (from_address=["Köse", "Şahin"] finds mail from either); at most 12 from/to
+    combinations per call.
+
+    Size: larger_than / smaller_than take bytes or "500K", "5M".
+
+    Attachments: has_attachment=true/false keeps mail with/without attachments;
+    attachment_name matches part of an attachment's file name (accents ignored, so "sema"
+    finds "Şema.pdf") and implies has_attachment. Pictures shown inside the mail body
+    (inline, e.g. signature logos) do not count, though get_message lists them. These read the structure of at most the
+    500 newest matches per folder; if more matched, `attachment_scan` says so, so narrow
+    the search with dates or a sender for older mail.
+
+    Turkish: at most one text field per search may contain Turkish/non-ASCII characters
+    (each from/to list item counts separately); that field is also searched in its ASCII
+    spelling (Köse also finds Kose) and the hits are merged, so type names with their
+    Turkish letters.
 
     folder="*" searches every folder (INBOX, Sent, Drafts, Dersler, Duyurular.*, ...) in one
     call; use it when you don't know where a mail was filed. Each result then has a
@@ -100,6 +120,10 @@ def search_messages(
         before=before,
         unread_only=unread_only,
         limit=limit,
+        larger_than=larger_than,
+        smaller_than=smaller_than,
+        has_attachment=has_attachment,
+        attachment_name=attachment_name,
     )
 
 

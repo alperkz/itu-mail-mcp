@@ -9,6 +9,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `mail_status`: login check and INBOX counts
 - `list_folders`, `list_messages`, `search_messages`: browse and search (Turkish text works)
 - `search_messages` with `folder="*"` searches every selectable folder at once; results are merged newest first, each with its `folder`, and `limit` applies to the combined list
+- `search_messages` filters: `from_address`/`to_address` take a list for OR (`["Köse", "Şahin"]`); `larger_than`/`smaller_than` take bytes or `500K`/`5M`; `has_attachment` and `attachment_name` (accent-insensitive part of a file name) read each match's `BODYSTRUCTURE`, at most the 500 newest matches per folder, since IMAP SEARCH can't look at attachments. Inline pictures in the body (signature logos) don't count as attachments
 - A Turkish search term is also searched in its ASCII spelling (`Köse` → `Kose`, `Bilgisayarlı` → `Bilgisayarli`) and the hits are merged, since many mails spell names without Turkish letters
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
 - `lookup_contact`: finds an address by (part of) a name, accent-insensitive (`sahin` finds `Şahin`), from the From/To/Cc of the latest ~2000 mails in INBOX and Sent, most frequent first. Cached for an hour per server process

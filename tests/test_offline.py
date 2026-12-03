@@ -387,6 +387,34 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _raw_params(header) -> str:
+    """Header parameters as Dovecot puts them in BODYSTRUCTURE: raw, keys upper-cased."""
+    pairs = []
+    for piece in str(header or "").split(";")[1:]:
+        key, _, value = piece.strip().partition("=")
+        if key:
+            pairs.append('"%s" "%s"' % (key.upper(), value.strip().strip('"')))
+    return "(" + " ".join(pairs) + ")" if pairs else "NIL"
+
+
+def _fake_bodystructure(part) -> str:
+    if part.is_multipart():
+        children = "".join(_fake_bodystructure(p) for p in part.get_payload())
+        return '(%s "%s" %s NIL NIL NIL)' % (children, part.get_content_subtype().upper(), _raw_params(part["Content-Type"]))
+    maintype, subtype = part.get_content_maintype().upper(), part.get_content_subtype().upper()
+    payload = part.get_payload()
+    fields = ['"%s"' % maintype, '"%s"' % subtype, _raw_params(part["Content-Type"]), "NIL", "NIL",
+              '"%s"' % (part["Content-Transfer-Encoding"] or "7BIT").upper(), str(len(payload))]
+    if maintype == "TEXT":
+        fields.append(str(payload.count("\n")))
+    fields.append("NIL")  # md5
+    disposition = part["Content-Disposition"]
+    fields.append('("%s" %s)' % (str(disposition).split(";")[0].strip().upper(), _raw_params(disposition))
+                  if disposition else "NIL")
+    fields += ["NIL", "NIL"]
+    return "(" + " ".join(fields) + ")"
+
+
 class FakeMailbox:
     """A tiny IMAP server: real messages in folders, with enough SEARCH, FETCH, STORE,
     EXPUNGE and APPEND for the client. Matching is a plain case-insensitive substring,
@@ -458,6 +486,10 @@ class FakeMailbox:
                 if uid not in box:
                     continue
                 raw, flags = box[uid]
+                if "BODYSTRUCTURE" in args[1]:
+                    structure = _fake_bodystructure(_email.message_from_bytes(raw, policy=compat32))
+                    out.append(("%s (UID %s BODYSTRUCTURE %s)" % (len(out) + 1, uid, structure)).encode())
+                    continue
                 fields = _re.search(r"HEADER\.FIELDS \(([^)]*)\)", args[1])
                 if fields:
                     names = set(fields.group(1).upper().split())
@@ -494,6 +526,11 @@ class FakeMailbox:
         if key in ("SINCE", "BEFORE"):
             tokens.pop(0)
             return lambda raw, flags, uid: True
+        if key in ("LARGER", "SMALLER"):
+            size = int(tokens.pop(0))
+            if key == "LARGER":
+                return lambda raw, flags, uid: len(raw) > size
+            return lambda raw, flags, uid: len(raw) < size
         if key == "UID":
             wanted = set(tokens.pop(0).split(","))
             return lambda raw, flags, uid: uid in wanted
@@ -842,3 +879,94 @@ def test_get_thread_combines_ids_into_one_search_per_folder(box):
     searches = [c for c in box.fake.calls if c[0] == "SEARCH" and c[1] == "INBOX"]
     assert len(searches) == 1  # 4 known ids, one SEARCH; nothing new turns up
     assert searches[0][2].count("OR") == 11
+
+
+# ------------------------------------------------------- OR / size / attachments
+
+
+def test_search_several_senders_is_or(box):
+    a = box.fake.add("INBOX", _mail("Rapor", frm="Hatice Köse <hatice@itu.edu.tr>", date="Mon, 02 Nov 2026 09:00:00 +0300"))
+    b = box.fake.add("INBOX", _mail("Toplantı", frm="Yusuf Şahin <yusuf@itu.edu.tr>", date="Tue, 03 Nov 2026 09:00:00 +0300"))
+    box.fake.add("INBOX", _mail("Reklam", frm="shop@example.com"))
+    result = box.search("INBOX", from_=["Köse", "Şahin"])
+    assert [m["uid"] for m in result["messages"]] == [b, a]
+    assert result["also_searched"] == ["Kose", "Sahin"]
+
+
+def test_search_or_works_in_all_folders(box):
+    a = box.fake.add("INBOX", _mail("Bir", frm="a@itu.edu.tr", date="Mon, 02 Nov 2026 09:00:00 +0300"))
+    b = box.fake.add("Sent", _mail("İki", frm="x@itu.edu.tr", to="b@itu.edu.tr", date="Tue, 03 Nov 2026 09:00:00 +0300"))
+    result = box.search("*", from_=["a@itu.edu.tr", "x@itu.edu.tr"], to="itu.edu.tr")
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [("Sent", b), ("INBOX", a)]
+
+
+def test_search_caps_alternatives(box):
+    with pytest.raises(MailError, match="alternatives"):
+        box.search("INBOX", from_=[f"k{i}" for i in range(5)], to=[f"t{i}" for i in range(3)])
+
+
+def test_search_by_size(box):
+    small = box.fake.add("INBOX", _mail("Kısa"))
+    big = box.fake.add("INBOX", _mail("Büyük", attachments=[("veri.pdf", b"x" * 300_000)]))
+    assert [m["uid"] for m in box.search("INBOX", larger_than="200K")["messages"]] == [big]
+    assert [m["uid"] for m in box.search("INBOX", smaller_than=100_000)["messages"]] == [small]
+    larger = [c for c in box.fake.calls if c[0] == "SEARCH" and "LARGER" in c[2]][0][2]
+    assert larger[larger.index("LARGER") + 1] == str(200 * 1024)
+
+
+@pytest.mark.parametrize("value, size", [(2048, 2048), ("500K", 512000), ("5M", 5 * 1024**2), ("1,5 MB", 1572864), ("3kb", 3072)])
+def test_parse_size(value, size):
+    assert imap_client._parse_size(value) == size
+
+
+def test_parse_size_rejects_nonsense():
+    with pytest.raises(MailError):
+        imap_client._parse_size("çok büyük")
+
+
+def test_search_has_attachment(box):
+    plain = box.fake.add("INBOX", _mail("Düz"))
+    pdf = box.fake.add("INBOX", _mail("Ekli", attachments=[("Ara rapor.pdf", b"%PDF")]))
+    assert [m["uid"] for m in box.search("INBOX", has_attachment=True)["messages"]] == [pdf]
+    assert [m["uid"] for m in box.search("INBOX", has_attachment=False)["messages"]] == [plain]
+
+
+def test_search_attachment_name_is_accent_insensitive(box):
+    box.fake.add("INBOX", _mail("Bir", attachments=[("Ara rapor.pdf", b"%PDF")]))
+    sema = box.fake.add("INBOX", _mail("İki", attachments=[("Ek-2 Şema.pdf", b"%PDF")]))
+    result = box.search("INBOX", attachment_name="sema")
+    assert [m["uid"] for m in result["messages"]] == [sema]
+    assert box.search("*", attachment_name="RAPOR")["total_matches"] == 1
+
+
+def test_search_attachment_scan_is_capped(box, monkeypatch):
+    monkeypatch.setattr(imap_client, "ATTACHMENT_SCAN_LIMIT", 2)
+    for i in range(3):
+        box.fake.add("INBOX", _mail(f"M{i}", attachments=[("a.pdf", b"%PDF")]))
+    result = box.search("INBOX", has_attachment=True)
+    assert result["total_matches"] == 2
+    assert result["attachment_scan"] == {"scanned": 2, "candidates": 3}
+
+
+def test_search_attachment_name_with_has_attachment_false_is_refused(box):
+    with pytest.raises(MailError):
+        box.search("INBOX", has_attachment=False, attachment_name="x")
+
+
+def test_bodystructure_with_literal_and_encoded_names():
+    # Dovecot sends a non-ASCII parameter as a literal; RFC 2231 and 2047 names both appear.
+    data = [
+        (b'1 (UID 5 BODYSTRUCTURE (("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "8BIT" 10 1 NIL NIL NIL NIL)'
+         b'("APPLICATION" "PDF" ("NAME" {12}', "Ödev 1.pdf".encode()),
+        b') NIL NIL "BASE64" 100 NIL ("ATTACHMENT" ("FILENAME*" "utf-8\'\'%C5%9Eema.pdf")) NIL NIL)'
+        b'("IMAGE" "PNG" ("NAME" "=?utf-8?B?bG9nby5wbmc=?=") NIL NIL "BASE64" 50 NIL ("INLINE" NIL) NIL NIL)'
+        b'("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 300 (NIL "Konu" NIL NIL NIL NIL NIL NIL NIL NIL)'
+        b' ("TEXT" "PLAIN" NIL NIL NIL "7BIT" 5 1 NIL NIL NIL NIL) 3 NIL NIL NIL NIL)'
+        b' "MIXED" ("BOUNDARY" "b") NIL NIL NIL))',
+        b'2 (UID 6 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 4 1 NIL NIL NIL NIL))',
+    ]
+    structures = imap_client._bodystructures(data)
+    assert imap_client._attachments_in(structures["5"]) == ["Şema.pdf", None]
+    assert imap_client._attachments_in(structures["6"]) == []
+    assert imap_client._decode_param({"name": "=?utf-8?B?bG9nby5wbmc=?="}, "name") == "logo.png"
+    assert imap_client._decode_param({"filename*0": "uzun ", "filename*1": "ad.pdf"}, "filename") == "uzun ad.pdf"
