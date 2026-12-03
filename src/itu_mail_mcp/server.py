@@ -20,6 +20,8 @@ It can also organise mail: create_folder (subfolders via parent) and move_messag
 Move mail only when the user asked for it; moved messages get new uids.
 rename_folder and delete_folder (empty folders only) need the user's go-ahead too.
 flag_message stars mail; use it only when the user explicitly says to flag or unflag.
+If drafting is enabled: save_draft, update_draft (to change a draft; it returns a new uid)
+and delete_draft (only on request). Nothing is ever sent; the user sends from webmail.
 
 Typical flow: list_messages or search_messages to find mail, then get_message with
 the uid (and the same folder) to read it. Reading never marks mail as read.
@@ -185,6 +187,44 @@ if WRITE_ENABLED:
             quote=quote,
             attachments=attachments,
         )
+
+    @mcp.tool()
+    def update_draft(
+        uid: str,
+        to: str | None = None,
+        cc: str | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        add_attachments: list[str] | None = None,
+        remove_attachments: list[str] | None = None,
+    ) -> Any:
+        """Edit a draft that is already in the Drafts folder (uid from save_draft, or from
+        list_messages on the Drafts folder). Use this instead of saving a second draft when
+        the user wants changes. It does NOT send anything.
+
+        Only the fields you pass change; everything else (recipients, subject, body,
+        attachments, and the reply threading In-Reply-To/References) is kept. body replaces
+        the whole text, so pass the full new text, not a diff; cc="" removes Cc.
+        add_attachments are local paths; remove_attachments are attachment file names as
+        shown by get_message. The draft is re-saved, so it gets a NEW uid, which is
+        returned; the old uid stops existing."""
+        return _run(
+            client.update_draft,
+            uid,
+            to=to,
+            cc=cc,
+            subject=subject,
+            body=body,
+            add_attachments=add_attachments,
+            remove_attachments=remove_attachments,
+        )
+
+    @mcp.tool()
+    def delete_draft(uid: str, folder: str | None = None) -> Any:
+        """Permanently delete one draft from the Drafts folder. Only call it when the user
+        asks to delete or discard that draft. It refuses to touch any other folder, so it
+        cannot delete received or sent mail."""
+        return _run(client.delete_draft, uid, folder)
 
 
 def main() -> None:

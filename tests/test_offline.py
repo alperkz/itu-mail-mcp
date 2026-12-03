@@ -372,3 +372,271 @@ def test_save_draft_rejects_attachments_over_limit(drafts, tmp_path, monkeypatch
     with pytest.raises(MailError, match="limit"):
         drafts.save_draft("a@example.edu", "Konu", "Metin", attachments=[str(tmp_path / "a.txt"), str(tmp_path / "b.txt")])
     assert not [c for c in drafts.conn.calls if c[0] == "APPEND"]
+
+
+# ------------------------------------------------- in-memory mailbox for drafts etc.
+
+import email as _email
+import re as _re
+from email.policy import compat32
+
+
+def _unquote(value: str) -> str:
+    if value.startswith('"') and value.endswith('"'):
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value
+
+
+class FakeMailbox:
+    """A tiny IMAP server: real messages in folders, with enough SEARCH, FETCH, STORE,
+    EXPUNGE and APPEND for the client. Matching is a plain case-insensitive substring,
+    like Dovecot without full-text search (so "Kose" does not find "Köse")."""
+
+    def __init__(self, capabilities="IMAP4rev1 UIDPLUS MOVE", appenduid=True):
+        self.boxes = {"INBOX": {}, "Sent": {}, "Drafts": {}, "Dersler": {}}
+        self.specials = {"Sent": "\\Sent", "Drafts": "\\Drafts"}
+        self.noselect = {"Dersler"}
+        self.caps, self.appenduid = capabilities, appenduid
+        self.next_uid = 1
+        self.selected, self.readonly, self.literal = None, True, None
+        self.calls = []
+
+    def add(self, folder, raw, flags=()):
+        self.boxes.setdefault(folder, {})
+        uid = str(self.next_uid)
+        self.next_uid += 1
+        self.boxes[folder][uid] = [raw, set(flags)]
+        return uid
+
+    def message(self, folder, uid):
+        return _email.message_from_bytes(self.boxes[folder][uid][0], policy=policy.default)
+
+    # -- protocol
+    def list(self):
+        lines = []
+        for name in self.boxes:
+            flags = ["\\HasNoChildren"] + ([self.specials[name]] if name in self.specials else [])
+            flags += ["\\Noselect"] if name in self.noselect else []
+            lines.append(b'(%s) "." "%s"' % (" ".join(flags).encode(), encode_mutf7(name).encode()))
+        return "OK", lines
+
+    def capability(self):
+        return "OK", [self.caps.encode()]
+
+    def select(self, mailbox, readonly=True):
+        name = decode_mutf7(_unquote(mailbox))
+        self.calls.append(("SELECT", name, readonly))
+        if name not in self.boxes or name in self.noselect:
+            return "NO", [b"Mailbox doesn't exist"]
+        self.selected, self.readonly = name, readonly
+        return "OK", [str(len(self.boxes[name])).encode()]
+
+    def append(self, mailbox, flags, date_time, message):
+        name = decode_mutf7(_unquote(mailbox))
+        uid = self.add(name, message, flags.strip("()").split())
+        self.calls.append(("APPEND", name, uid))
+        if self.appenduid:
+            return "OK", [b"[APPENDUID 1 %s] Append completed." % uid.encode()]
+        return "OK", [b"Append completed."]
+
+    def uid(self, command, *args):
+        literal, self.literal = self.literal, None
+        self.calls.append((command, self.selected, args, literal))
+        box = self.boxes[self.selected]
+        if command == "SEARCH":
+            tokens = list(args)
+            if tokens[:2] == ["CHARSET", "UTF-8"]:
+                tokens = tokens[2:]
+            preds = []
+            while tokens:
+                preds.append(self._criterion(tokens, literal))
+            hits = [uid for uid, (raw, flags) in box.items() if all(p(raw, flags, uid) for p in preds)]
+            return "OK", [" ".join(hits).encode()]
+        if command == "FETCH":
+            out = []
+            for uid in args[0].split(","):
+                if uid not in box:
+                    continue
+                raw, flags = box[uid]
+                fields = _re.search(r"HEADER\.FIELDS \(([^)]*)\)", args[1])
+                if fields:
+                    names = set(fields.group(1).upper().split())
+                    parsed = _email.message_from_bytes(raw, policy=compat32)
+                    data = "".join(f"{k}: {v}\r\n" for k, v in parsed.items() if k.upper() in names).encode() + b"\r\n"
+                else:
+                    data = raw
+                meta = b"1 (UID %s FLAGS (%s) RFC822.SIZE %d BODY[] {%d}" % (
+                    uid.encode(), " ".join(sorted(flags)).encode(), len(raw), len(data))
+                out += [(meta, data), b")"]
+            return "OK", out
+        if command == "STORE":
+            if self.readonly:
+                return "NO", [b"read-only"]
+            for uid in args[0].split(","):
+                if uid in box:
+                    box[uid][1].update(args[2].strip("()").split())
+            return "OK", [None]
+        if command == "EXPUNGE":
+            if self.readonly:
+                return "NO", [b"read-only"]
+            for uid in args[0].split(","):
+                if uid in box and "\\Deleted" in box[uid][1]:
+                    del box[uid]
+            return "OK", [None]
+        return "BAD", [b"unknown"]
+
+    def _criterion(self, tokens, literal):
+        key = tokens.pop(0).upper()
+        if key == "ALL":
+            return lambda raw, flags, uid: True
+        if key == "UNSEEN":
+            return lambda raw, flags, uid: "\\Seen" not in flags
+        if key in ("SINCE", "BEFORE"):
+            tokens.pop(0)
+            return lambda raw, flags, uid: True
+        if key == "UID":
+            wanted = set(tokens.pop(0).split(","))
+            return lambda raw, flags, uid: uid in wanted
+        if key == "OR":
+            a, b = self._criterion(tokens, literal), self._criterion(tokens, literal)
+            return lambda raw, flags, uid: a(raw, flags, uid) or b(raw, flags, uid)
+        header = tokens.pop(0) if key == "HEADER" else None
+        needle = (_unquote(tokens.pop(0)) if tokens else literal.decode()).casefold()
+
+        def match(raw, flags, uid):
+            msg = _email.message_from_bytes(raw, policy=policy.default)
+            if key == "TEXT":
+                hay = " ".join(str(v) for v in msg.values()) + " " + imap_client._body_text(msg)[0]
+            else:
+                hay = str(msg.get(header or key, ""))
+            return needle in hay.casefold()
+
+        return match
+
+
+def _mail(subject, frm="Hatice Köse <hatice@itu.edu.tr>", to="kuzun23@itu.edu.tr", date="Mon, 30 Nov 2026 10:00:00 +0300",
+          msgid=None, in_reply_to=None, references=None, body="Merhaba", cc=None, attachments=()):
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"], msg["Date"] = frm, to, subject, date
+    if cc:
+        msg["Cc"] = cc
+    if msgid:
+        msg["Message-ID"] = msgid
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    if references:
+        msg["References"] = references
+    msg.set_content(body)
+    for name, data in attachments:
+        msg.add_attachment(data, maintype="application", subtype="pdf", filename=name)
+    return msg.as_bytes(policy=policy.SMTP)
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    fake = FakeMailbox()
+    c = MailClient(state_dir=tmp_path)
+
+    @contextmanager
+    def connect(credentials=None):
+        yield fake
+
+    monkeypatch.setattr(c, "connect", connect)
+    monkeypatch.setattr(imap_client, "load_credentials", lambda: imap_client.Credentials("kuzun23", "x", "env"))
+    c.fake = fake
+    return c
+
+
+# ---------------------------------------------------------- update/delete draft
+
+
+def _reply_draft(box):
+    return box.fake.add(
+        "Drafts",
+        _mail("Re: BAP raporu", frm="kuzun23@itu.edu.tr", to="Hatice Köse <hatice@itu.edu.tr>",
+              cc="yusuf@itu.edu.tr", msgid="<d1@itu.edu.tr>", in_reply_to="<orig@itu.edu.tr>",
+              references="<root@itu.edu.tr> <orig@itu.edu.tr>", body="İlk taslak",
+              attachments=[("Ara rapor.pdf", b"%PDF old"), ("Ek-2 Şema.pdf", b"%PDF sema")]),
+        flags=["\\Draft", "\\Seen"],
+    )
+
+
+def test_update_draft_changes_body_and_keeps_the_rest(box):
+    old = _reply_draft(box)
+    result = box.update_draft(old, body="Düzeltilmiş metin")
+    assert old not in box.fake.boxes["Drafts"]
+    assert result["uid"] in box.fake.boxes["Drafts"] and result["replaced_uid"] == old
+    msg = box.fake.message("Drafts", result["uid"])
+    assert msg["In-Reply-To"] == "<orig@itu.edu.tr>"
+    assert msg["References"] == "<root@itu.edu.tr> <orig@itu.edu.tr>"
+    assert msg["To"] == "Hatice Köse <hatice@itu.edu.tr>" and msg["Cc"] == "yusuf@itu.edu.tr"
+    assert msg["Subject"] == "Re: BAP raporu" and msg["From"] == "kuzun23@itu.edu.tr"
+    assert msg.get_body(("plain",)).get_content().strip() == "Düzeltilmiş metin"
+    assert [p.get_filename() for p in msg.iter_attachments()] == ["Ara rapor.pdf", "Ek-2 Şema.pdf"]
+    assert list(msg.iter_attachments())[1].get_payload(decode=True) == b"%PDF sema"
+    assert box.fake.boxes["Drafts"][result["uid"]][1] >= {"\\Draft", "\\Seen"}
+
+
+def test_update_draft_swaps_attachments_and_clears_cc(box, tmp_path):
+    old = _reply_draft(box)
+    (tmp_path / "Son rapor.pdf").write_bytes(b"%PDF new")
+    result = box.update_draft(old, cc="", subject="Re: BAP raporu (son)",
+                              add_attachments=[str(tmp_path / "Son rapor.pdf")], remove_attachments=["Ara rapor.pdf"])
+    msg = box.fake.message("Drafts", result["uid"])
+    assert msg["Cc"] is None and msg["Subject"] == "Re: BAP raporu (son)"
+    assert msg.get_body(("plain",)).get_content().strip() == "İlk taslak"
+    assert [a["filename"] for a in result["attachments"]] == ["Ek-2 Şema.pdf", "Son rapor.pdf"]
+    assert [p.get_filename() for p in msg.iter_attachments()] == ["Ek-2 Şema.pdf", "Son rapor.pdf"]
+
+
+def test_update_draft_unknown_attachment_changes_nothing(box):
+    old = _reply_draft(box)
+    with pytest.raises(MailError, match="no attachment"):
+        box.update_draft(old, remove_attachments=["yok.pdf"])
+    assert list(box.fake.boxes["Drafts"]) == [old]
+
+
+def test_update_draft_counts_kept_attachments_in_limit(box, tmp_path, monkeypatch):
+    old = _reply_draft(box)
+    monkeypatch.setattr(imap_client, "MAX_ATTACHMENT_BYTES", 20)
+    (tmp_path / "x.pdf").write_bytes(b"0123456789")
+    with pytest.raises(MailError, match="limit"):
+        box.update_draft(old, add_attachments=[str(tmp_path / "x.pdf")])
+    assert list(box.fake.boxes["Drafts"]) == [old]
+
+
+def test_update_draft_without_appenduid_finds_new_uid(box):
+    box.fake.appenduid = False
+    old = _reply_draft(box)
+    result = box.update_draft(old, subject="Yeni konu")
+    assert list(box.fake.boxes["Drafts"]) == [result["uid"]]
+
+
+def test_update_draft_only_reads_drafts(box):
+    uid = box.fake.add("INBOX", _mail("Gelen"))
+    with pytest.raises(MailError, match="No message"):
+        box.update_draft(uid, body="x")  # uid is looked up in Drafts, not INBOX
+    assert uid in box.fake.boxes["INBOX"]
+
+
+def test_delete_draft(box):
+    old = _reply_draft(box)
+    keep = box.fake.add("Drafts", _mail("Başka"), flags=["\\Deleted"])  # must survive: UID EXPUNGE only
+    assert box.delete_draft(old) == {"deleted": old, "folder": "Drafts", "subject": "Re: BAP raporu"}
+    assert list(box.fake.boxes["Drafts"]) == [keep]
+
+
+def test_delete_draft_refuses_other_folders(box):
+    uid = box.fake.add("INBOX", _mail("Gelen"))
+    with pytest.raises(MailError, match="not the Drafts folder"):
+        box.delete_draft(uid, folder="INBOX")
+    assert uid in box.fake.boxes["INBOX"]
+    assert not [c for c in box.fake.calls if c[0] in ("STORE", "EXPUNGE")]
+
+
+def test_delete_draft_needs_uidplus(box):
+    box.fake.caps = "IMAP4rev1"
+    old = _reply_draft(box)
+    with pytest.raises(MailError, match="UIDPLUS"):
+        box.delete_draft(old)
+    assert old in box.fake.boxes["Drafts"]

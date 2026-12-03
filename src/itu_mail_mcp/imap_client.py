@@ -332,10 +332,20 @@ class MailClient:
     @contextmanager
     def folder(self, name: str, readonly: bool = True) -> Iterator[imaplib.IMAP4_SSL]:
         with self.connect() as conn:
-            status, data = conn.select(_quote(encode_mutf7(name)), readonly=readonly)
-            if status != "OK":
-                raise MailError(f"Cannot open folder {name!r}: {data}")
+            self._select(conn, name, readonly)
             yield conn
+
+    @staticmethod
+    def _select(conn: imaplib.IMAP4_SSL, name: str, readonly: bool = True) -> None:
+        status, data = conn.select(_quote(encode_mutf7(name)), readonly=readonly)
+        if status != "OK":
+            raise MailError(f"Cannot open folder {name!r}: {data}")
+
+    @staticmethod
+    def _capabilities(conn: imaplib.IMAP4_SSL) -> set[str]:
+        # imaplib keeps the pre-login list; MOVE/UIDPLUS are only advertised after login.
+        _, caps = conn.capability()
+        return set(caps[-1].decode().upper().split()) if caps and caps[-1] else set()
 
     # -------------------------------------------------------------- read
 
@@ -640,9 +650,7 @@ class MailClient:
             present = set(self._search_uids(conn, ["UID", ",".join(uids)], None))
             found = [uid for uid in uids if uid in present]
             missing = [uid for uid in uids if uid not in present]
-            # imaplib keeps the pre-login list; MOVE/UIDPLUS are only advertised after login.
-            _, caps = conn.capability()
-            capabilities = set(caps[-1].decode().upper().split()) if caps and caps[-1] else set()
+            capabilities = self._capabilities(conn)
             if found:
                 target = _quote(encode_mutf7(destination))
                 uid_set = ",".join(found)
@@ -762,3 +770,115 @@ class MailClient:
                 result["warning"] = "The original has no Message-ID, so the draft is not threaded."
         result["note"] = "Not sent. Review and send it from webmail."
         return result
+
+    # ------------------------------------------------------------ drafts
+
+    def _open_drafts(self, conn: imaplib.IMAP4_SSL, folder: str | None = None) -> str:
+        """Select the Drafts folder read-write; refuse any other folder."""
+        drafts = self._drafts_folder(conn)
+        if folder is not None and folder != drafts:
+            raise MailError(f"Only drafts can be changed; {folder!r} is not the Drafts folder ({drafts!r}).")
+        self._select(conn, drafts, readonly=False)
+        return drafts
+
+    def _expunge_uid(self, conn: imaplib.IMAP4_SSL, uid: str) -> None:
+        # UID EXPUNGE removes only this message, never other mail already marked \Deleted.
+        if "UIDPLUS" not in self._capabilities(conn):
+            raise MailError("Server does not support UIDPLUS; cannot delete a single message safely.")
+        status, data = conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+        if status == "OK":
+            status, data = conn.uid("EXPUNGE", uid)
+        if status != "OK":
+            raise MailError(f"Could not delete message {uid}: {data}")
+
+    def delete_draft(self, uid: str, folder: str | None = None) -> dict[str, Any]:
+        with self.connect() as conn:
+            drafts = self._open_drafts(conn, folder)
+            msg, _ = self._fetch_message(conn, uid)
+            self._expunge_uid(conn, uid)
+        return {"deleted": uid, "folder": drafts, "subject": _header(msg, "Subject")}
+
+    def update_draft(
+        self,
+        uid: str,
+        to: str | None = None,
+        cc: str | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        add_attachments: list[str] | None = None,
+        remove_attachments: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Replace a draft with an edited copy. Fields left as None keep their old value
+        (cc="" clears Cc); attachments are kept unless named in remove_attachments."""
+        with self.connect() as conn:
+            drafts = self._open_drafts(conn)
+            old, _ = self._fetch_message(conn, uid)
+
+            kept = list(old.iter_attachments())
+            names = [unicodedata.normalize("NFC", part.get_filename() or "") for part in kept]
+            for name in remove_attachments or []:
+                wanted = unicodedata.normalize("NFC", name)
+                if wanted not in names:
+                    raise MailError(f"Draft {uid} has no attachment {name!r}; it has {names or 'none'}.")
+                index = names.index(wanted)
+                del kept[index], names[index]
+            kept_size = sum(len(part.get_payload(decode=True) or b"") for part in kept)
+            files = _read_attachments(add_attachments, already=kept_size)
+
+            msg = EmailMessage()
+            msg["From"] = _header(old, "From")
+            new_to = to if to is not None else _header(old, "To")
+            new_cc = cc if cc is not None else _header(old, "Cc")
+            new_subject = subject if subject is not None else _header(old, "Subject")
+            if new_to:
+                msg["To"] = new_to
+            if new_cc:
+                msg["Cc"] = new_cc
+            msg["Subject"] = new_subject
+            msg["Date"] = email.utils.formatdate(localtime=True)
+            msg["Message-ID"] = email.utils.make_msgid(domain="itu.edu.tr")
+            for name in ("In-Reply-To", "References"):
+                if _header(old, name):
+                    msg[name] = _header(old, name)
+
+            if body is not None:
+                msg.set_content(body)
+            else:
+                plain, html = old.get_body(("plain",)), old.get_body(("html",))
+                if plain is not None:
+                    msg.set_content(plain.get_content())
+                    if html is not None:
+                        msg.add_alternative(html.get_content(), subtype="html")
+                elif html is not None:
+                    msg.set_content(html.get_content(), subtype="html")
+                else:
+                    msg.set_content("")
+            if kept:
+                msg.make_mixed()
+                for part in kept:  # attached as they were: same bytes, type and name
+                    msg.attach(part)
+            _add_attachments(msg, files)
+
+            # New copy first, so a failure never leaves the user without the draft.
+            new_uid = self._append_draft(conn, drafts, msg)
+            self._select(conn, drafts, readonly=False)
+            try:
+                self._expunge_uid(conn, uid)
+            except MailError as exc:
+                raise MailError(f"Saved the edited draft (uid {new_uid}) but could not remove the old one: {exc}") from exc
+
+        attachments = [
+            {"filename": name, "size": len(part.get_payload(decode=True) or b""), "content_type": part.get_content_type()}
+            for name, part in zip(names, kept)
+        ] + _attachment_summary(files)
+        return {
+            "uid": new_uid,
+            "replaced_uid": uid,
+            "folder": drafts,
+            "to": new_to,
+            "cc": new_cc or None,
+            "subject": new_subject,
+            "in_reply_to": _header(old, "In-Reply-To") or None,
+            "attachments": attachments,
+            "note": "Not sent. Review and send it from webmail.",
+        }
