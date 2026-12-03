@@ -78,6 +78,15 @@ def encode_mutf7(name: str) -> str:
     return "".join(out)
 
 
+_TURKISH_ASCII = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+def turkish_to_ascii(value: str) -> str:
+    """Köse -> Kose, Şahin -> Sahin: how Turkish names often appear in mail typed on
+    English keyboards or by foreign systems."""
+    return value.translate(_TURKISH_ASCII)
+
+
 def _quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -466,20 +475,35 @@ class MailClient:
                     "Only one search field may contain non-ASCII (e.g. Turkish) characters; "
                     "narrow the others to ASCII or search in two steps."
                 )
+        ascii_variant: str | None = None
         if literal is not None:
+            # Also look for the ASCII spelling (Köse -> Kose) and merge the hits.
+            ascii_variant = turkish_to_ascii(literal)
+            if ascii_variant == literal:
+                ascii_variant = None
             criteria.append(literal_key)
         elif any(value for _, value in text_fields):
             criteria = ["CHARSET", "UTF-8", *criteria]
         if not criteria:
             criteria = ["ALL"]
         searches = [(criteria, literal)]
+        if ascii_variant is not None:
+            base = criteria[:-1]  # still starts with CHARSET UTF-8, which is harmless
+            if ascii_variant.isascii():
+                searches.append(([*base, literal_key, _quote(ascii_variant)], None))
+            else:  # other non-ASCII letters remain (e.g. "é"): still needs a literal
+                searches.append(([*base, literal_key], ascii_variant))
 
         if folder == "*":
-            return self._search_all_folders(searches, limit)
-        with self.folder(folder) as conn:
-            uids = self._union_search(conn, searches)
-            messages = self._fetch_summaries(conn, uids[:limit])
-        return {"folder": folder, "total_matches": len(uids), "messages": messages}
+            result = self._search_all_folders(searches, limit)
+        else:
+            with self.folder(folder) as conn:
+                uids = self._union_search(conn, searches)
+                messages = self._fetch_summaries(conn, uids[:limit])
+            result = {"folder": folder, "total_matches": len(uids), "messages": messages}
+        if ascii_variant is not None:
+            result["also_searched"] = ascii_variant
+        return result
 
     def _union_search(self, conn: imaplib.IMAP4_SSL, searches: list[tuple[list[str], str | None]]) -> list[str]:
         """UIDs matching any of the searches in the selected folder, newest first."""

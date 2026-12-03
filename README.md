@@ -9,6 +9,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `mail_status`: login check and INBOX counts
 - `list_folders`, `list_messages`, `search_messages`: browse and search (Turkish text works)
 - `search_messages` with `folder="*"` searches every selectable folder at once; results are merged newest first, each with its `folder`, and `limit` applies to the combined list
+- A Turkish search term is also searched in its ASCII spelling (`Köse` → `Kose`, `Bilgisayarlı` → `Bilgisayarli`) and the hits are merged, since many mails spell names without Turkish letters
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail

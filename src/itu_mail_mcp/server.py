@@ -79,7 +79,9 @@ def search_messages(
     limit: int = 20,
 ) -> Any:
     """Search a folder. text matches headers and body. Dates are YYYY-MM-DD (since inclusive,
-    before exclusive). At most one text field may contain Turkish/non-ASCII characters.
+    before exclusive). At most one text field may contain Turkish/non-ASCII characters;
+    that field is also searched in its ASCII spelling (Köse also finds Kose, Şahin finds
+    Sahin) and the hits are merged, so type names with their Turkish letters.
 
     folder="*" searches every folder (INBOX, Sent, Drafts, Dersler, Duyurular.*, ...) in one
     call; use it when you don't know where a mail was filed. Each result then has a
