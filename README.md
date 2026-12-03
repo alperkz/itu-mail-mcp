@@ -11,9 +11,11 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
-- `mark_as_read`, `save_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set
+- `mark_as_read`, `save_draft`, `update_draft`, `delete_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set
 - `save_draft` with `reply_to_uid` saves a real reply: it sets `In-Reply-To` and `References` so it lands in the original thread, fills in the recipient and "Re:" subject, quotes the original (`quote=false` to skip) and with `reply_all=true` copies the other recipients, minus you, into Cc
 - `save_draft` with `attachments` (local paths, `~` works) attaches files. Turkish file names are encoded per RFC 2231; more than 25 MB in total or a missing file is refused before anything is saved
+- `update_draft` edits a draft in Drafts: only the fields you pass change, attachments and the reply threading are kept, and files can be added or removed by name. The draft is saved again, so it gets a new uid (returned); the old copy is removed with `UID EXPUNGE`
+- `delete_draft` deletes one draft and refuses to work outside the Drafts folder
 
 ## Security
 
