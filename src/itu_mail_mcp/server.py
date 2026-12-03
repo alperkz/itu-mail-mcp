@@ -112,12 +112,12 @@ def get_message(uid: str, folder: str = "INBOX", max_chars: int = 20000) -> Any:
 
 @mcp.tool()
 def get_thread(uid: str, folder: str = "INBOX") -> Any:
-    """Show the whole conversation a message belongs to: every mail in INBOX, Sent and
-    Drafts (plus `folder`) linked to it through Message-ID, In-Reply-To and References,
-    oldest first, as uid/folder/from/date/subject. Use it to see who already replied, or
-    whether the user answered or has a draft, before writing a reply. It lists headers
-    only; read a message with get_message using its uid and folder. Read-only; mail in
-    other folders (e.g. Dersler) is not included unless it is `folder`."""
+    """Show the whole conversation a message belongs to: every mail in any folder (INBOX,
+    Sent, Drafts, Dersler, Duyurular.*, ...) linked to it through Message-ID, In-Reply-To
+    and References, oldest first, as uid/folder/from/date/subject. Use it to see who
+    already replied, or whether the user answered or has a draft, before writing a reply.
+    It lists headers only; read a message with get_message using its uid and folder.
+    Read-only. Trash and Junk are left out unless the message itself is there."""
     return _run(client.get_thread, uid, folder)
 
 
