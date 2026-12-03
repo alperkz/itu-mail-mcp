@@ -146,6 +146,17 @@ def get_thread(uid: str, folder: str = "INBOX") -> Any:
 
 
 @mcp.tool()
+def list_drafts(limit: int = 20, resolve_replies: bool = True) -> Any:
+    """List the drafts in the Drafts folder, newest first (limit at most 50): uid, date,
+    to, cc, subject, attachment file names, and `reply_to`: the mail a draft answers
+    (folder, uid, from, date, subject, found in any folder), {"found": false} if that mail
+    is gone, or null for a new mail. Use it for "which drafts do I have / which mails did
+    I draft a reply to". Read-only; the uids work with get_message(folder=<Drafts>) and
+    update_draft. resolve_replies=false skips the lookup of the answered mails."""
+    return _run(client.list_drafts, limit, resolve_replies)
+
+
+@mcp.tool()
 def download_attachment(uid: str, index: int, folder: str = "INBOX") -> Any:
     """Save attachment number `index` (from get_message) under ~/.itu_mail_state/attachments
     and return its local path."""
@@ -255,8 +266,8 @@ if WRITE_ENABLED:
         add_attachments: list[str] | None = None,
         remove_attachments: list[str] | None = None,
     ) -> Any:
-        """Edit a draft that is already in the Drafts folder (uid from save_draft, or from
-        list_messages on the Drafts folder). Use this instead of saving a second draft when
+        """Edit a draft that is already in the Drafts folder (uid from save_draft or
+        list_drafts). Use this instead of saving a second draft when
         the user wants changes. It does NOT send anything.
 
         Only the fields you pass change; everything else (recipients, subject, body,
