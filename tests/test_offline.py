@@ -675,3 +675,41 @@ def test_search_single_folder_unchanged(box):
     box.fake.add("Sent", _mail("Staj"))
     result = box.search("INBOX", subject="Staj")
     assert result["total_matches"] == 1 and "folder" not in result["messages"][0]
+
+
+# ------------------------------------------------------ Turkish/ASCII tolerance
+
+
+def test_turkish_to_ascii():
+    assert imap_client.turkish_to_ascii("Öğretmen Ayşe Bilgisayarlı İTÜ Çalışma Günü") == "Ogretmen Ayse Bilgisayarli ITU Calisma Gunu"
+
+
+def test_search_turkish_also_finds_ascii_spelling(box):
+    a = box.fake.add("INBOX", _mail("Toplantı", frm="Ali Öğretmen <ali@itu.edu.tr>"))
+    b = box.fake.add("INBOX", _mail("Meeting", frm="Ali Ogretmen <aogretmen@example.org>"))
+    box.fake.add("INBOX", _mail("Diğer", frm="Biri <biri@itu.edu.tr>"))
+    result = box.search(from_="Öğretmen", text="e")
+    assert sorted(m["uid"] for m in result["messages"]) == sorted([a, b])
+    assert result["total_matches"] == 2 and result["also_searched"] == "Ogretmen"
+    searches = [c for c in box.fake.calls if c[0] == "SEARCH"]
+    assert searches[0][2][-1] == "FROM" and searches[0][3] == "Öğretmen".encode()  # literal path unchanged
+    assert searches[1][2][-2:] == ("FROM", '"Ogretmen"') and searches[1][3] is None
+    assert '"e"' in searches[1][2]  # other criteria kept
+
+
+def test_search_ascii_variant_in_all_folders(box):
+    a = box.fake.add("INBOX", _mail("Bilgisayarlı görü"))
+    b = box.fake.add("Sent", _mail("Re: Bilgisayarli goru"))
+    result = box.search("*", subject="Bilgisayarlı")
+    assert sorted((m["folder"], m["uid"]) for m in result["messages"]) == [("INBOX", a), ("Sent", b)]
+
+
+def test_search_ascii_input_runs_once(box):
+    box.search(subject="Ogretmen")
+    assert len([c for c in box.fake.calls if c[0] == "SEARCH"]) == 1
+
+
+def test_search_mixed_non_ascii_variant_stays_literal(box):
+    box.search(subject="Café Ayşe")
+    searches = [c for c in box.fake.calls if c[0] == "SEARCH"]
+    assert [s[3] for s in searches] == ["Café Ayşe".encode(), "Café Ayse".encode()]
