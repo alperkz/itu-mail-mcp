@@ -508,6 +508,17 @@ class FakeMailbox:
                 if uid in box:
                     box[uid][1].update(args[2].strip("()").split())
             return "OK", [None]
+        if command == "MOVE":
+            if self.readonly:
+                return "NO", [b"read-only"]
+            target = decode_mutf7(_unquote(args[1]))
+            if target not in self.boxes:
+                return "NO", [b"[TRYCREATE] Mailbox doesn't exist"]
+            for uid in args[0].split(","):
+                if uid in box:
+                    raw, flags = box.pop(uid)
+                    self.add(target, raw, flags)
+            return "OK", [b"Move completed."]
         if command == "EXPUNGE":
             if self.readonly:
                 return "NO", [b"read-only"]
@@ -1010,3 +1021,77 @@ def test_list_drafts_limit_and_no_lookup(box):
 
 def test_list_drafts_empty(box):
     assert box.list_drafts() == {"folder": "Drafts", "total": 0, "drafts": []}
+
+
+# ------------------------------------------------------------------------ trash
+
+
+@pytest.fixture
+def trash_box(box):
+    box.fake.boxes["Trash"] = {}
+    box.fake.specials["Trash"] = "\\Trash"
+    box.fake.boxes["Duyurular.Bölüm"] = {}
+    return box
+
+
+def _in(box, folder):
+    return {box.fake.message(folder, uid)["Subject"]: uid for uid in box.fake.boxes[folder]}
+
+
+def test_trash_moves_and_untrash_restores_to_origin(trash_box):
+    a = trash_box.fake.add("INBOX", _mail("Reklam", msgid="<ad@x.com>"))
+    b = trash_box.fake.add("Duyurular.Bölüm", _mail("Eski duyuru", msgid="<old@itu.edu.tr>"))
+    first = trash_box.trash_messages([a, "999"], "INBOX")
+    assert first["trashed"] == [a] and first["not_found"] == ["999"] and first["to"] == "Trash"
+    trash_box.trash_messages([b], "Duyurular.Bölüm")
+    assert not trash_box.fake.boxes["INBOX"] and set(_in(trash_box, "Trash")) == {"Reklam", "Eski duyuru"}
+
+    in_trash = _in(trash_box, "Trash")
+    result = trash_box.untrash_messages([in_trash["Reklam"], in_trash["Eski duyuru"]])
+    assert result["restored"] == {"INBOX": [in_trash["Reklam"]], "Duyurular.Bölüm": [in_trash["Eski duyuru"]]}
+    assert "Reklam" in _in(trash_box, "INBOX") and "Eski duyuru" in _in(trash_box, "Duyurular.Bölüm")
+    assert not trash_box.fake.boxes["Trash"]
+    assert trash_box._load_origins() == {}  # restored mail is forgotten
+
+
+def test_trash_never_deletes(trash_box):
+    a = trash_box.fake.add("INBOX", _mail("X", msgid="<x@itu.edu.tr>"))
+    trash_box.trash_messages([a])
+    commands = {c[0] for c in trash_box.fake.calls}
+    assert "EXPUNGE" not in commands and "STORE" not in commands
+
+
+def test_trash_refuses_trash_folder(trash_box):
+    with pytest.raises(MailError, match="already"):
+        trash_box.trash_messages(["1"], "Trash")
+
+
+def test_trash_without_trash_folder(box):
+    box.fake.add("INBOX", _mail("X"))
+    with pytest.raises(MailError, match="No Trash"):
+        box.trash_messages(["1"])
+
+
+def test_untrash_unknown_origin_needs_destination(trash_box):
+    stray = trash_box.fake.add("Trash", _mail("Telefondan silindi", msgid="<p@itu.edu.tr>"))
+    result = trash_box.untrash_messages([stray, "999"])
+    assert result["unknown_origin"] == [stray] and result["restored"] == {} and result["not_found"] == ["999"]
+    assert stray in trash_box.fake.boxes["Trash"]
+    result = trash_box.untrash_messages([stray], destination="INBOX")
+    assert list(result["restored"]) == ["INBOX"] and "Telefondan silindi" in _in(trash_box, "INBOX")
+
+
+def test_untrash_reports_vanished_origin_folder(trash_box):
+    a = trash_box.fake.add("Duyurular.Bölüm", _mail("Duyuru", msgid="<d@itu.edu.tr>"))
+    trash_box.trash_messages([a], "Duyurular.Bölüm")
+    del trash_box.fake.boxes["Duyurular.Bölüm"]
+    result = trash_box.untrash_messages(list(trash_box.fake.boxes["Trash"]))
+    assert "Duyurular.Bölüm" in result["failed"] and result["restored"] == {}
+
+
+def test_trash_origins_are_capped(trash_box, monkeypatch):
+    monkeypatch.setattr(imap_client, "TRASH_ORIGINS_MAX", 2)
+    for i in range(3):
+        uid = trash_box.fake.add("INBOX", _mail(f"M{i}", msgid=f"<m{i}@itu.edu.tr>"))
+        trash_box.trash_messages([uid])
+    assert list(trash_box._load_origins()) == ["<m1@itu.edu.tr>", "<m2@itu.edu.tr>"]

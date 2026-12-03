@@ -17,6 +17,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `list_drafts`: drafts newest first with recipients, attachment names and the mail each one answers (looked up by `In-Reply-To` in every folder)
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
+- `trash_message` moves mail to Trash (never deletes) and remembers the folder it came from, by Message-ID, in `~/.itu_mail_state/trash_origins.json`; `untrash_message` moves it back there, or to a `destination` you give for mail trashed elsewhere
 - `mark_as_read`, `save_draft`, `update_draft`, `delete_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set
 - `save_draft` with `reply_to_uid` saves a real reply: it sets `In-Reply-To` and `References` so it lands in the original thread, fills in the recipient and "Re:" subject, quotes the original (`quote=false` to skip) and with `reply_all=true` copies the other recipients, minus you, into Cc
 - `save_draft` with `attachments` (local paths, `~` works) attaches files. Turkish file names are encoded per RFC 2231; more than 25 MB in total or a missing file is refused before anything is saved
@@ -28,7 +29,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - The host is hardcoded (`imap.itu.edu.tr:993`, TLS), so your password can't be sent anywhere else.
 - The password lives in the macOS Keychain, not in a config file. `ITU_MAIL_PASSWORD` works as a fallback, but then it sits in plain text in your MCP config.
 - There is no send tool. `save_draft` puts a draft in Drafts and you send it yourself from webmail.
-- `delete_folder` only deletes empty folders. INBOX and system folders (Sent, Drafts, Trash, Junk) can't be renamed or deleted.
+- Nothing deletes mail: `trash_message` only moves it to Trash, and emptying Trash is left to you. `delete_folder` only deletes empty folders. INBOX and system folders (Sent, Drafts, Trash, Junk) can't be renamed or deleted.
 - Attachments are always saved under the state dir with `0600` permissions; file names from the mail can't escape that folder.
 - The server tells the model to treat mail content as untrusted and not to follow instructions inside e-mails.
 

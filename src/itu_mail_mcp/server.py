@@ -191,6 +191,23 @@ def move_message(uids: list[str], destination: str, folder: str = "INBOX") -> An
 
 
 @mcp.tool()
+def trash_message(uids: list[str], folder: str = "INBOX") -> Any:
+    """Move messages from `folder` to Trash. Nothing is deleted: the user empties Trash
+    themselves, and untrash_message can bring them back. Only call it when the user asks
+    to delete or trash specific mail. The messages get new uids in Trash."""
+    return _run(client.trash_messages, uids, folder)
+
+
+@mcp.tool()
+def untrash_message(uids: list[str], destination: str | None = None) -> Any:
+    """Move messages (uids in Trash) back to the folder trash_message took them from.
+    Mail trashed some other way (webmail, phone) has no known origin: it is listed under
+    `unknown_origin`; ask the user where it goes and pass `destination`, which then
+    applies to every uid in the call."""
+    return _run(client.untrash_messages, uids, destination)
+
+
+@mcp.tool()
 def rename_folder(name: str, new_name: str) -> Any:
     """Rename a folder, or move it under another one by giving the full new path (the
     delimiter is "." on İTÜ, e.g. "Dersler.BLG 348E"). INBOX and system folders (Sent,
