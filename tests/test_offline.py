@@ -640,3 +640,38 @@ def test_delete_draft_needs_uidplus(box):
     with pytest.raises(MailError, match="UIDPLUS"):
         box.delete_draft(old)
     assert old in box.fake.boxes["Drafts"]
+
+
+# ------------------------------------------------------------ all-folder search
+
+
+def test_search_all_folders_merges_by_date(box):
+    box.fake.boxes["Duyurular.Bölüm"] = {}
+    old = box.fake.add("INBOX", _mail("Staj duyurusu", date="Mon, 02 Nov 2026 09:00:00 +0300"))
+    box.fake.add("INBOX", _mail("Başka konu"))
+    new = box.fake.add("Duyurular.Bölüm", _mail("Staj başvuruları", date="Tue, 01 Dec 2026 09:00:00 +0300"))
+    mid = box.fake.add("Sent", _mail("Re: staj", date="Fri, 20 Nov 2026 12:00:00 +0000"))
+    result = box.search("*", subject="staj")
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [
+        ("Duyurular.Bölüm", new), ("Sent", mid), ("INBOX", old)]
+    assert result["total_matches"] == 3
+    assert result["matches_per_folder"] == {"INBOX": 1, "Sent": 1, "Duyurular.Bölüm": 1}
+    selected = [c[1] for c in box.fake.calls if c[0] == "SELECT"]
+    assert "Dersler" not in selected  # \Noselect folders are skipped
+    assert "Duyurular.Bölüm" in selected
+
+
+def test_search_all_folders_applies_limit_to_total(box):
+    for i in range(3):
+        box.fake.add("INBOX", _mail(f"Rapor {i}", date=f"Mon, 0{i + 1} Nov 2026 10:00:00 +0300"))
+        box.fake.add("Sent", _mail(f"Rapor yanıt {i}", date=f"Mon, 0{i + 1} Dec 2026 10:00:00 +0300"))
+    result = box.search("*", text="Rapor", limit=4)
+    assert result["total_matches"] == 6
+    assert [m["subject"] for m in result["messages"]] == ["Rapor yanıt 2", "Rapor yanıt 1", "Rapor yanıt 0", "Rapor 2"]
+
+
+def test_search_single_folder_unchanged(box):
+    box.fake.add("INBOX", _mail("Staj"))
+    box.fake.add("Sent", _mail("Staj"))
+    result = box.search("INBOX", subject="Staj")
+    assert result["total_matches"] == 1 and "folder" not in result["messages"][0]

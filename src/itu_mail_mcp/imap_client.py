@@ -14,7 +14,7 @@ import threading
 import time
 import unicodedata
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from email import policy
 from email.errors import HeaderParseError
 from email.headerregistry import Address
@@ -229,6 +229,17 @@ def _quoted(original: EmailMessage) -> str:
     text, _ = _body_text(original)
     quoted = "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
     return f"On {_header(original, 'Date')}, {_header(original, 'From')} wrote:\n{quoted}"
+
+
+def _date_key(iso: str | None) -> float:
+    """Sort key for _summary dates; unparseable dates sort last."""
+    try:
+        parsed = datetime.fromisoformat(iso or "")
+    except ValueError:
+        return float("-inf")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 def _summary(uid: str, flags: list[str], size: str | None, header_bytes: bytes) -> dict[str, Any]:
@@ -461,12 +472,56 @@ class MailClient:
             criteria = ["CHARSET", "UTF-8", *criteria]
         if not criteria:
             criteria = ["ALL"]
+        searches = [(criteria, literal)]
 
+        if folder == "*":
+            return self._search_all_folders(searches, limit)
         with self.folder(folder) as conn:
-            uids = self._search_uids(conn, criteria, literal)
-            uids.sort(key=int, reverse=True)
+            uids = self._union_search(conn, searches)
             messages = self._fetch_summaries(conn, uids[:limit])
         return {"folder": folder, "total_matches": len(uids), "messages": messages}
+
+    def _union_search(self, conn: imaplib.IMAP4_SSL, searches: list[tuple[list[str], str | None]]) -> list[str]:
+        """UIDs matching any of the searches in the selected folder, newest first."""
+        uids: set[str] = set()
+        for criteria, literal in searches:
+            uids.update(self._search_uids(conn, criteria, literal))
+        return sorted(uids, key=int, reverse=True)
+
+    def _search_all_folders(self, searches: list[tuple[list[str], str | None]], limit: int) -> dict[str, Any]:
+        found: list[dict[str, Any]] = []
+        per_folder: dict[str, int] = {}
+        skipped: list[str] = []
+        with self.connect() as conn:
+            folders = [
+                f["name"] for f in self._folder_index(conn).values()
+                if not {"\\Noselect", "\\NonExistent"} & set(f["flags"])
+            ]
+            for name in folders:
+                try:
+                    self._select(conn, name)
+                    uids = self._union_search(conn, searches)
+                except (MailError, imaplib.IMAP4.error):
+                    skipped.append(name)
+                    continue
+                if not uids:
+                    continue
+                per_folder[name] = len(uids)
+                # UIDs only order mail within one folder, so take each folder's newest
+                # `limit` and order the merged list by date.
+                for message in self._fetch_summaries(conn, uids[:limit]):
+                    message["folder"] = name
+                    found.append(message)
+        found.sort(key=lambda m: _date_key(m["date"]), reverse=True)
+        result: dict[str, Any] = {
+            "folder": "*",
+            "total_matches": sum(per_folder.values()),
+            "matches_per_folder": per_folder,
+            "messages": found[:limit],
+        }
+        if skipped:
+            result["skipped_folders"] = skipped
+        return result
 
     def _fetch_message(self, conn: imaplib.IMAP4_SSL, uid: str) -> tuple[EmailMessage, list[str]]:
         if not uid.isdigit():
