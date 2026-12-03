@@ -12,6 +12,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
 - `mark_as_read`, `save_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set
+- `save_draft` with `reply_to_uid` saves a real reply: it sets `In-Reply-To` and `References` so it lands in the original thread, fills in the recipient and "Re:" subject, quotes the original (`quote=false` to skip) and with `reply_all=true` copies the other recipients, minus you, into Cc
 
 ## Security
 

@@ -14,6 +14,8 @@ import time
 from contextlib import contextmanager
 from datetime import date
 from email import policy
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Iterator
@@ -163,6 +165,66 @@ def _html_to_text(html: str) -> str:
         tag.decompose()
     text = soup.get_text("\n")
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def _body_text(msg: EmailMessage) -> tuple[str, str | None]:
+    """The message body as text (plain preferred, HTML converted) and its source format."""
+    body_part = msg.get_body(preferencelist=("plain", "html"))
+    body, body_format = "", None
+    if body_part is not None:
+        try:
+            content = body_part.get_content()
+        except (LookupError, UnicodeDecodeError):
+            content = body_part.get_payload(decode=True).decode("utf-8", "replace")
+        if body_part.get_content_subtype() == "html":
+            body, body_format = _html_to_text(content), "html→text"
+        else:
+            body, body_format = content.strip(), "plain"
+    return body.replace("\r\n", "\n").replace("\r", "\n"), body_format
+
+
+_MSG_ID_RE = re.compile(r"<[^<>\s]+>")
+_REPLY_PREFIX_RE = re.compile(r"^\s*(re|ynt)\s*:", re.IGNORECASE)
+
+
+def _thread_headers(original: EmailMessage) -> tuple[str | None, str | None]:
+    """In-Reply-To and References for a reply to `original` (RFC 5322 section 3.6.4)."""
+    parent_id = _MSG_ID_RE.search(_header(original, "Message-ID"))
+    if not parent_id:
+        return None, None
+    ancestors = _MSG_ID_RE.findall(_header(original, "References"))
+    if not ancestors:
+        ancestors = _MSG_ID_RE.findall(_header(original, "In-Reply-To"))[:1]
+    chain = list(dict.fromkeys([*ancestors, parent_id.group()]))
+    return parent_id.group(), " ".join(chain)
+
+
+def _addresses(*values: str | None) -> list[tuple[str, str]]:
+    """(name, address) pairs from address header values, first occurrence of each address kept."""
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for name, addr in email.utils.getaddresses([v for v in values if v]):
+        key = addr.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append((name, addr.strip()))
+    return out
+
+
+def _format_addresses(pairs: list[tuple[str, str]]) -> str:
+    out = []
+    for name, addr in pairs:
+        try:  # Address keeps Turkish names readable and quotes them only when needed
+            out.append(str(Address(display_name=name, addr_spec=addr)))
+        except (ValueError, IndexError, HeaderParseError):
+            out.append(addr)
+    return ", ".join(out)
+
+
+def _quoted(original: EmailMessage) -> str:
+    text, _ = _body_text(original)
+    quoted = "\n".join(f"> {line}" if line else ">" for line in text.split("\n"))
+    return f"On {_header(original, 'Date')}, {_header(original, 'From')} wrote:\n{quoted}"
 
 
 def _summary(uid: str, flags: list[str], size: str | None, header_bytes: bytes) -> dict[str, Any]:
@@ -364,18 +426,7 @@ class MailClient:
         with self.folder(folder) as conn:
             msg, flags = self._fetch_message(conn, uid)
 
-        body_part = msg.get_body(preferencelist=("plain", "html"))
-        body, body_format = "", None
-        if body_part is not None:
-            try:
-                content = body_part.get_content()
-            except (LookupError, UnicodeDecodeError):
-                content = body_part.get_payload(decode=True).decode("utf-8", "replace")
-            if body_part.get_content_subtype() == "html":
-                body, body_format = _html_to_text(content), "html→text"
-            else:
-                body, body_format = content.strip(), "plain"
-        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        body, body_format = _body_text(msg)
         truncated = len(body) > max_chars
 
         return {
@@ -561,9 +612,55 @@ class MailClient:
             raise MailError(f"Could not update flags: {data}")
         return {"folder": folder, "uids": uids, "flagged": flagged}
 
-    def save_draft(self, to: str, subject: str, body: str, cc: str | None = None) -> dict[str, Any]:
+    def save_draft(
+        self,
+        to: str | None,
+        subject: str | None,
+        body: str,
+        cc: str | None = None,
+        *,
+        reply_to_uid: str | None = None,
+        reply_folder: str = "INBOX",
+        reply_all: bool = False,
+        quote: bool = True,
+    ) -> dict[str, Any]:
+        """Save a draft. With reply_to_uid it is a threaded reply to that message: to and
+        subject default to the sender and "Re: <subject>", reply_all copies the other
+        recipients into Cc, and quote appends the original text."""
         credentials = load_credentials()
         sender = credentials.username if "@" in credentials.username else f"{credentials.username}@itu.edu.tr"
+        in_reply_to = references = None
+
+        if reply_to_uid is not None:
+            with self.folder(reply_folder) as conn:
+                original, _ = self._fetch_message(conn, reply_to_uid)
+            in_reply_to, references = _thread_headers(original)
+            if to:
+                to_pairs = _addresses(to)
+            else:
+                # Replying to my own mail (e.g. from Sent) goes to its recipients, as webmail does.
+                author = _addresses(_header(original, "Reply-To") or _header(original, "From"))
+                to_pairs = [p for p in author if p[1].lower() != sender.lower()]
+                to_pairs = to_pairs or _addresses(_header(original, "To"))
+            cc_pairs = _addresses(cc)
+            if reply_all:
+                taken = {sender.lower(), *(addr.lower() for _, addr in to_pairs + cc_pairs)}
+                cc_pairs += [
+                    pair
+                    for pair in _addresses(_header(original, "To"), _header(original, "Cc"))
+                    if pair[1].lower() not in taken
+                ]
+            if not subject:
+                original_subject = _header(original, "Subject")
+                subject = original_subject if _REPLY_PREFIX_RE.match(original_subject) else f"Re: {original_subject}"
+            if quote:
+                body = f"{body.rstrip()}\n\n{_quoted(original)}\n"
+            to, cc = _format_addresses(to_pairs), _format_addresses(cc_pairs) or None
+            if not to:
+                raise MailError(f"Could not tell who message {reply_to_uid} came from; pass `to`.")
+        elif not to or not subject:
+            raise MailError("to and subject are required unless reply_to_uid is given.")
+
         msg = EmailMessage()
         msg["From"] = sender
         msg["To"] = to
@@ -572,6 +669,9 @@ class MailClient:
         msg["Subject"] = subject
         msg["Date"] = email.utils.formatdate(localtime=True)
         msg["Message-ID"] = email.utils.make_msgid(domain="itu.edu.tr")
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = references
         msg.set_content(body)
 
         drafts = next(
@@ -587,4 +687,10 @@ class MailClient:
             )
         if status != "OK":
             raise MailError(f"Could not save draft: {data}")
-        return {"saved_to": drafts, "to": to, "subject": subject, "note": "Not sent. Review and send it from webmail."}
+        result = {"saved_to": drafts, "to": to, "cc": cc, "subject": subject}
+        if reply_to_uid is not None:
+            result["in_reply_to"] = in_reply_to
+            if not in_reply_to:
+                result["warning"] = "The original has no Message-ID, so the draft is not threaded."
+        result["note"] = "Not sent. Review and send it from webmail."
+        return result

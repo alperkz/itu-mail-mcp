@@ -80,6 +80,11 @@ class FakeConn:
         self.calls.append(("RENAME", (old, new), None))
         return "OK", [b"done"]
 
+    def append(self, mailbox, flags, date_time, message):
+        self.calls.append(("APPEND", (mailbox, flags), None))
+        self.appended = message
+        return "OK", [b"done"]
+
     def list(self):
         return "OK", [
             b'(\\HasNoChildren) "/" "INBOX"',
@@ -240,6 +245,85 @@ def test_move_fallback_reports_failed_expunge(client, monkeypatch):
     monkeypatch.setattr(client.conn, "uid", uid)
     with pytest.raises(MailError, match="could not remove"):
         client.move_messages(["12"], "INBOX", "Drafts")
+
+
+def _original(**headers) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = headers.get("From", "Ali Hoca <ali@itu.edu.tr>")
+    msg["To"] = headers.get("To", "sekreter@itu.edu.tr, ogr123@itu.edu.tr")
+    msg["Cc"] = "kulup@itu.edu.tr, Ayşe Hoca <ayse@itu.edu.tr>"
+    msg["Subject"] = headers.get("Subject", "Kitap kulübü")
+    msg["Date"] = "Thu, 03 Dec 2026 12:42:15 +0300"
+    if headers.get("Message-ID", "<orig@itu.edu.tr>"):
+        msg["Message-ID"] = headers.get("Message-ID", "<orig@itu.edu.tr>")
+    msg["References"] = "<root@itu.edu.tr>"
+    msg.set_content("Merhaba,\n\nDestek rica ediyoruz.")
+    return msg.as_bytes(policy=policy.SMTP)
+
+
+@pytest.fixture
+def drafts(client, monkeypatch):
+    monkeypatch.setattr(imap_client, "load_credentials", lambda: imap_client.Credentials("ogr123", "x", "env"))
+
+    def saved():
+        return imap_client.email.message_from_bytes(client.conn.appended, policy=policy.default)
+
+    client.saved = saved
+    return client
+
+
+def test_save_draft_new_mail(drafts):
+    result = drafts.save_draft("a@example.edu", "Konu", "Metin")
+    msg = drafts.saved()
+    assert ("APPEND", ('"Drafts"', "(\\Draft \\Seen)"), None) in drafts.conn.calls
+    assert msg["To"] == "a@example.edu" and msg["Subject"] == "Konu"
+    assert msg["In-Reply-To"] is None and "in_reply_to" not in result
+    assert msg.get_content().strip() == "Metin"
+
+
+def test_save_draft_needs_to_and_subject_for_new_mail(drafts):
+    with pytest.raises(MailError, match="reply_to_uid"):
+        drafts.save_draft(None, "Konu", "Metin")
+    assert not [c for c in drafts.conn.calls if c[0] == "APPEND"]
+
+
+def test_reply_is_threaded_and_quotes_original(drafts):
+    drafts.conn.raw = _original()
+    result = drafts.save_draft(None, None, "Teşekkürler, destek oluruz.", reply_to_uid="12")
+    msg = drafts.saved()
+    assert msg["In-Reply-To"] == "<orig@itu.edu.tr>"
+    assert msg["References"] == "<root@itu.edu.tr> <orig@itu.edu.tr>"
+    assert msg["Subject"] == "Re: Kitap kulübü"
+    assert msg["To"] == "Ali Hoca <ali@itu.edu.tr>" and msg["Cc"] is None
+    body = msg.get_content()
+    assert body.startswith("Teşekkürler, destek oluruz.\n\nOn Thu, 03 Dec 2026 12:42:15 +0300, Ali Hoca")
+    assert "> Merhaba,\n>\n> Destek rica ediyoruz." in body
+    assert result["in_reply_to"] == "<orig@itu.edu.tr>"
+    fetch = [c for c in drafts.conn.calls if c[0] == "FETCH"]
+    assert "BODY.PEEK[]" in fetch[0][1][1]  # reading the original must not mark it read
+
+
+def test_reply_all_copies_others_but_not_me(drafts):
+    drafts.conn.raw = _original()
+    drafts.save_draft(None, None, "Tamam", cc="bolum@itu.edu.tr", reply_to_uid="12", reply_all=True, quote=False)
+    msg = drafts.saved()
+    cc = [a.addr_spec for a in msg["Cc"].addresses]
+    assert cc == ["bolum@itu.edu.tr", "sekreter@itu.edu.tr", "kulup@itu.edu.tr", "ayse@itu.edu.tr"]
+    assert msg["Cc"].addresses[-1].display_name == "Ayşe Hoca"
+    assert msg.get_content().strip() == "Tamam"
+
+
+def test_reply_to_own_mail_goes_to_its_recipients_and_keeps_prefix(drafts):
+    drafts.conn.raw = _original(**{"From": "ogr123@itu.edu.tr", "To": "hoca@itu.edu.tr", "Subject": "Ynt: Soru"})
+    drafts.save_draft(None, None, "Ek bilgi", reply_to_uid="12", quote=False)
+    msg = drafts.saved()
+    assert msg["To"] == "hoca@itu.edu.tr" and msg["Subject"] == "Ynt: Soru"
+
+
+def test_reply_without_message_id_warns(drafts):
+    drafts.conn.raw = _original(**{"Message-ID": ""})
+    result = drafts.save_draft(None, "Konu", "Metin", reply_to_uid="12")
+    assert "warning" in result and drafts.saved()["In-Reply-To"] is None
 
 
 def test_server_turns_connection_errors_into_error_dict():

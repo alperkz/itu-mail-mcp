@@ -150,10 +150,35 @@ if WRITE_ENABLED:
         return _run(client.set_read, uids, read, folder)
 
     @mcp.tool()
-    def save_draft(to: str, subject: str, body: str, cc: str | None = None) -> Any:
+    def save_draft(
+        body: str,
+        to: str | None = None,
+        subject: str | None = None,
+        cc: str | None = None,
+        reply_to_uid: str | None = None,
+        reply_folder: str = "INBOX",
+        reply_all: bool = False,
+        quote: bool = True,
+    ) -> Any:
         """Save a plain-text draft to the Drafts folder. It is NOT sent; the user sends it
-        from webmail after reviewing it."""
-        return _run(client.save_draft, to, subject, body, cc)
+        from webmail after reviewing it.
+
+        When answering an existing e-mail, always pass its uid as reply_to_uid (and
+        reply_folder if it is not in INBOX) so the draft is a real reply in the same thread,
+        not a separate mail. to then defaults to the sender and subject to "Re: <subject>";
+        reply_all=true copies the original To/Cc (minus the user) into Cc; quote=false
+        leaves out the quoted original. For a new mail, to and subject are required."""
+        return _run(
+            client.save_draft,
+            to,
+            subject,
+            body,
+            cc,
+            reply_to_uid=reply_to_uid,
+            reply_folder=reply_folder,
+            reply_all=reply_all,
+            quote=quote,
+        )
 
 
 def main() -> None:
