@@ -39,6 +39,9 @@ MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 # lookup_contact reads the From/To/Cc of this many recent mails per folder (INBOX, Sent).
 CONTACT_SCAN_LIMIT = 2000
 CONTACT_CACHE_SECONDS = 3600
+# get_thread follows reply links at most this many hops and stops past this many Message-IDs.
+THREAD_MAX_ROUNDS = 4
+THREAD_MAX_IDS = 200
 
 
 class MailError(RuntimeError):
@@ -1030,3 +1033,82 @@ class MailClient:
             if all(term in haystack for term in terms):
                 matches.append({**contact, "contact": _format_addresses([(contact["name"], contact["address"])])})
         return {"query": name, "matches": matches[:limit], "total_matches": len(matches), "messages_scanned": scanned}
+
+    # ------------------------------------------------------------ threads
+
+    def _thread_links(self, conn: imaplib.IMAP4_SSL, uids: list[str]) -> dict[str, tuple[str | None, set[str]]]:
+        """uid -> (its Message-ID, Message-IDs it points to) in the selected folder."""
+        if not uids:
+            return {}
+        _, data = conn.uid("FETCH", ",".join(uids), "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID IN-REPLY-TO REFERENCES)])")
+        links = {}
+        for meta, literal in _group_fetch(data):
+            uid = _meta_value(meta, b"UID")
+            if not uid:
+                continue
+            msg = email.message_from_bytes(literal, policy=policy.default)
+            own = _MSG_ID_RE.search(_header(msg, "Message-ID"))
+            related = set(_MSG_ID_RE.findall(_header(msg, "References")))
+            related.update(_MSG_ID_RE.findall(_header(msg, "In-Reply-To")))
+            links[uid] = (own.group() if own else None, related)
+        return links
+
+    def get_thread(self, uid: str, folder: str = "INBOX") -> dict[str, Any]:
+        if not uid.isdigit():
+            raise MailError("uid must be numeric.")
+        with self.connect() as conn:
+            folders = list(dict.fromkeys([
+                folder, "INBOX", self._special_folder(conn, "\\Sent", "Sent"), self._drafts_folder(conn),
+            ]))
+            self._select(conn, folder)
+            start = self._thread_links(conn, [uid])
+            if uid not in start:
+                raise MailError(f"No message with UID {uid} in {folder!r}.")
+            own, related = start[uid]
+            ids = ({own} if own else set()) | related
+            found: dict[str, set[str]] = {name: set() for name in folders}
+            found[folder].add(uid)
+
+            # Anything whose Message-ID, In-Reply-To or References names a known id is in the
+            # thread; its own links can reveal more ids (e.g. a reply that only cites its parent).
+            searched: set[str] = set()
+            for _ in range(THREAD_MAX_ROUNDS):
+                pending = ids - searched
+                if not pending or len(searched) >= THREAD_MAX_IDS:
+                    break
+                searched |= pending
+                for name in folders:
+                    try:
+                        self._select(conn, name)
+                    except MailError:
+                        continue
+                    hits: set[str] = set()
+                    for message_id in sorted(pending):
+                        q = _quote(message_id)
+                        hits.update(self._search_uids(conn, [
+                            "OR", "HEADER", "Message-ID", q,
+                            "OR", "HEADER", "In-Reply-To", q, "HEADER", "References", q,
+                        ], None))
+                    new = sorted(hits - found[name], key=int)
+                    found[name].update(new)
+                    for linked_id, linked in self._thread_links(conn, new).values():
+                        ids |= linked | ({linked_id} if linked_id else set())
+
+            messages = []
+            for name, uids in found.items():
+                if not uids:
+                    continue
+                self._select(conn, name)
+                for summary in self._fetch_summaries(conn, sorted(uids, key=int)):
+                    messages.append({
+                        "uid": summary["uid"],
+                        "folder": name,
+                        "from": summary["from"],
+                        "date": summary["date"],
+                        "subject": summary["subject"],
+                    })
+        messages.sort(key=lambda m: _date_key(m["date"]))
+        result: dict[str, Any] = {"uid": uid, "folder": folder, "count": len(messages), "messages": messages}
+        if not ids:
+            result["note"] = "This message has no Message-ID or reply headers, so no thread could be followed."
+        return result

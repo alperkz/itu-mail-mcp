@@ -766,3 +766,45 @@ def test_lookup_contact_scans_only_recent_mail(box, monkeypatch):
 def test_lookup_contact_rejects_empty_query(box):
     with pytest.raises(MailError):
         box.lookup_contact("  ")
+
+
+# -------------------------------------------------------------------- get_thread
+
+
+def test_get_thread_follows_replies_across_folders(box):
+    root = box.fake.add("INBOX", _mail("BAP toplantısı", msgid="<root@itu.edu.tr>", date="Mon, 02 Nov 2026 09:00:00 +0300"))
+    mine = box.fake.add("Sent", _mail("Re: BAP toplantısı", frm="kuzun23@itu.edu.tr", msgid="<r1@itu.edu.tr>",
+                                       in_reply_to="<root@itu.edu.tr>", references="<root@itu.edu.tr>",
+                                       date="Mon, 02 Nov 2026 11:00:00 +0300"))
+    # Cites only its parent, so it is found in the second round via <r1@itu.edu.tr>.
+    answer = box.fake.add("INBOX", _mail("Re: Re: BAP toplantısı", msgid="<r2@itu.edu.tr>", in_reply_to="<r1@itu.edu.tr>",
+                                         date="Tue, 03 Nov 2026 08:00:00 +0300"))
+    draft = box.fake.add("Drafts", _mail("Re: Re: BAP toplantısı", frm="kuzun23@itu.edu.tr", msgid="<d@itu.edu.tr>",
+                                         in_reply_to="<r2@itu.edu.tr>", references="<root@itu.edu.tr> <r1@itu.edu.tr> <r2@itu.edu.tr>",
+                                         date="Wed, 04 Nov 2026 08:00:00 +0300"), flags=["\\Draft"])
+    box.fake.add("INBOX", _mail("Başka konu", msgid="<other@itu.edu.tr>"))
+    result = box.get_thread(answer)
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [
+        ("INBOX", root), ("Sent", mine), ("INBOX", answer), ("Drafts", draft)]
+    assert set(result["messages"][0]) == {"uid", "folder", "from", "date", "subject"}
+    assert result["count"] == 4
+
+
+def test_get_thread_from_the_root_finds_descendants(box):
+    root = box.fake.add("Sent", _mail("Soru", frm="kuzun23@itu.edu.tr", msgid="<q@itu.edu.tr>"))
+    reply = box.fake.add("INBOX", _mail("Re: Soru", msgid="<a@itu.edu.tr>", references="<q@itu.edu.tr>",
+                                        date="Tue, 01 Dec 2026 10:00:00 +0300"))
+    result = box.get_thread(root, folder="Sent")
+    assert [(m["folder"], m["uid"]) for m in result["messages"]] == [("Sent", root), ("INBOX", reply)]
+
+
+def test_get_thread_without_headers_returns_the_message(box):
+    raw = _mail("Eski")
+    uid = box.fake.add("INBOX", raw)
+    result = box.get_thread(uid)
+    assert [m["uid"] for m in result["messages"]] == [uid] and "note" in result
+
+
+def test_get_thread_unknown_uid(box):
+    with pytest.raises(MailError, match="No message"):
+        box.get_thread("999")
