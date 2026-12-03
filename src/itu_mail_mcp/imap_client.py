@@ -6,11 +6,13 @@ import base64
 import email
 import email.utils
 import imaplib
+import mimetypes
 import os
 import re
 import ssl
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import date
 from email import policy
@@ -31,6 +33,8 @@ DEFAULT_TIMEOUT = 30
 HEADER_FIELDS = "FROM TO CC SUBJECT DATE MESSAGE-ID"
 # Folders the mail clients rely on; they are never renamed or deleted.
 SPECIAL_USE_FLAGS = {"\\Sent", "\\Drafts", "\\Trash", "\\Junk", "\\Archive", "\\All"}
+# İTÜ's mail server rejects messages over 25 MB; attachments past that make an unsendable draft.
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 
 class MailError(RuntimeError):
@@ -246,6 +250,48 @@ def _safe_filename(name: str | None, fallback: str) -> str:
     cleaned = Path(name or "").name.strip().replace("\x00", "")
     cleaned = re.sub(r"[\\/:*?\"<>|\r\n\t]", "_", cleaned).lstrip(".")
     return cleaned[:150] or fallback
+
+
+def _read_attachments(paths: list[str] | None, already: int = 0) -> list[dict[str, Any]]:
+    """Load local files for attaching. `already` is the size of attachments kept from before."""
+    files: list[tuple[Path, str]] = []
+    total = already
+    for raw in paths or []:
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            raise MailError(f"Attachment not found (or not a file): {raw}")
+        total += path.stat().st_size
+        files.append((path, raw))
+    if total > MAX_ATTACHMENT_BYTES:
+        raise MailError(
+            f"Attachments total {total / 1024 / 1024:.1f} MB; the limit is "
+            f"{MAX_ATTACHMENT_BYTES // 1024 // 1024} MB."
+        )
+    out = []
+    for path, _ in files:
+        content_type, encoding = mimetypes.guess_type(path.name)
+        if content_type is None or encoding is not None:  # e.g. .tar.gz is not a plain tar
+            content_type = "application/octet-stream"
+        data = path.read_bytes()
+        out.append({
+            # macOS hands out decomposed (NFD) names; mail clients expect composed ones.
+            "filename": unicodedata.normalize("NFC", path.name),
+            "content_type": content_type,
+            "data": data,
+            "size": len(data),
+        })
+    return out
+
+
+def _add_attachments(msg: EmailMessage, files: list[dict[str, Any]]) -> None:
+    for item in files:
+        maintype, subtype = item["content_type"].split("/", 1)
+        # EmailMessage writes non-ASCII names as RFC 2231 (filename*=utf-8''...).
+        msg.add_attachment(item["data"], maintype=maintype, subtype=subtype, filename=item["filename"])
+
+
+def _attachment_summary(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"filename": f["filename"], "size": f["size"], "content_type": f["content_type"]} for f in files]
 
 
 # ------------------------------------------------------------------- client
@@ -483,6 +529,32 @@ class MailClient:
         _, data = conn.list()
         return {f["name"]: f for f in (_parse_list_line(item) for item in data) if f}
 
+    def _special_folder(self, conn: imaplib.IMAP4_SSL, flag: str, fallback: str) -> str:
+        return next((f["name"] for f in self._folder_index(conn).values() if flag in f["flags"]), fallback)
+
+    def _drafts_folder(self, conn: imaplib.IMAP4_SSL) -> str:
+        return self._special_folder(conn, "\\Drafts", "Drafts")
+
+    def _append_draft(self, conn: imaplib.IMAP4_SSL, drafts: str, msg: EmailMessage) -> str | None:
+        """APPEND msg to drafts; returns its uid when the server reports it (UIDPLUS)."""
+        status, data = conn.append(
+            _quote(encode_mutf7(drafts)),
+            "(\\Draft \\Seen)",
+            imaplib.Time2Internaldate(time.time()),
+            msg.as_bytes(),
+        )
+        if status != "OK":
+            raise MailError(f"Could not save draft: {data}")
+        match = re.search(rb"APPENDUID \d+ (\d+)", b" ".join(d for d in data if isinstance(d, bytes)))
+        if match:
+            return match.group(1).decode()
+        # No UIDPLUS: look the draft up by its fresh Message-ID.
+        status, _ = conn.select(_quote(encode_mutf7(drafts)), readonly=True)
+        if status != "OK":
+            return None
+        uids = self._search_uids(conn, ["HEADER", "Message-ID", _quote(msg["Message-ID"])], None)
+        return uids[-1] if uids else None
+
     def create_folder(self, name: str, parent: str | None = None) -> dict[str, Any]:
         name = name.strip()
         if not name:
@@ -623,10 +695,13 @@ class MailClient:
         reply_folder: str = "INBOX",
         reply_all: bool = False,
         quote: bool = True,
+        attachments: list[str] | None = None,
     ) -> dict[str, Any]:
         """Save a draft. With reply_to_uid it is a threaded reply to that message: to and
         subject default to the sender and "Re: <subject>", reply_all copies the other
-        recipients into Cc, and quote appends the original text."""
+        recipients into Cc, and quote appends the original text. attachments are local
+        file paths."""
+        files = _read_attachments(attachments)  # fail before touching the server
         credentials = load_credentials()
         sender = credentials.username if "@" in credentials.username else f"{credentials.username}@itu.edu.tr"
         in_reply_to = references = None
@@ -673,21 +748,14 @@ class MailClient:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = references
         msg.set_content(body)
+        _add_attachments(msg, files)
 
-        drafts = next(
-            (f["name"] for f in self.list_folders() if "\\Drafts" in f["flags"]),
-            "Drafts",
-        )
         with self.connect() as conn:
-            status, data = conn.append(
-                _quote(encode_mutf7(drafts)),
-                "(\\Draft \\Seen)",
-                imaplib.Time2Internaldate(time.time()),
-                msg.as_bytes(),
-            )
-        if status != "OK":
-            raise MailError(f"Could not save draft: {data}")
-        result = {"saved_to": drafts, "to": to, "cc": cc, "subject": subject}
+            drafts = self._drafts_folder(conn)
+            uid = self._append_draft(conn, drafts, msg)
+        result = {"saved_to": drafts, "uid": uid, "to": to, "cc": cc, "subject": subject}
+        if files:
+            result["attachments"] = _attachment_summary(files)
         if reply_to_uid is not None:
             result["in_reply_to"] = in_reply_to
             if not in_reply_to:

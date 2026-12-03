@@ -159,15 +159,20 @@ if WRITE_ENABLED:
         reply_folder: str = "INBOX",
         reply_all: bool = False,
         quote: bool = True,
+        attachments: list[str] | None = None,
     ) -> Any:
         """Save a plain-text draft to the Drafts folder. It is NOT sent; the user sends it
-        from webmail after reviewing it.
+        from webmail after reviewing it. Returns the draft's uid in Drafts (for update_draft).
 
         When answering an existing e-mail, always pass its uid as reply_to_uid (and
         reply_folder if it is not in INBOX) so the draft is a real reply in the same thread,
         not a separate mail. to then defaults to the sender and subject to "Re: <subject>";
         reply_all=true copies the original To/Cc (minus the user) into Cc; quote=false
-        leaves out the quoted original. For a new mail, to and subject are required."""
+        leaves out the quoted original. For a new mail, to and subject are required.
+
+        attachments: local file paths on the user's computer (~ allowed), only files the
+        user asked to attach. Missing files or more than 25 MB in total are rejected and
+        nothing is saved. The result lists each attached file's name and size."""
         return _run(
             client.save_draft,
             to,
@@ -178,6 +183,7 @@ if WRITE_ENABLED:
             reply_folder=reply_folder,
             reply_all=reply_all,
             quote=quote,
+            attachments=attachments,
         )
 
 
