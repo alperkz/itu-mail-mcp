@@ -79,7 +79,12 @@ def search_messages(
     limit: int = 20,
 ) -> Any:
     """Search a folder. text matches headers and body. Dates are YYYY-MM-DD (since inclusive,
-    before exclusive). At most one text field may contain Turkish/non-ASCII characters."""
+    before exclusive). At most one text field may contain Turkish/non-ASCII characters.
+
+    folder="*" searches every folder (INBOX, Sent, Drafts, Dersler, Duyurular.*, ...) in one
+    call; use it when you don't know where a mail was filed. Each result then has a
+    `folder`, which you must pass to get_message along with its uid. Results are newest
+    first by date and limit caps the combined list."""
     return _run(
         client.search,
         folder,
