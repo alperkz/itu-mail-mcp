@@ -116,6 +116,19 @@ def download_attachment(uid: str, index: int, folder: str = "INBOX") -> Any:
 
 
 @mcp.tool()
+def lookup_contact(name: str, limit: int = 10) -> Any:
+    """Find someone's e-mail address from the user's own mail: matches `name` (part of a
+    name or address, accents ignored, so "sahin" finds "Şahin") against the From/To/Cc of
+    the latest ~2000 mails in INBOX and Sent, most frequent correspondents first. Each
+    match has a ready "Ad <adres>" string in `contact`.
+
+    Call it before save_draft when the user names a person but not an address. It only
+    knows people who appear in recent mail; with no match, ask the user for the address
+    instead of guessing one. Read-only; results are cached for an hour."""
+    return _run(client.lookup_contact, name, limit)
+
+
+@mcp.tool()
 def create_folder(name: str, parent: str | None = None) -> Any:
     """Create a mail folder. With parent (e.g. "INBOX" or "Dersler"), it is created as a
     subfolder. Does nothing if the folder already exists."""

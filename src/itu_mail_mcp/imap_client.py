@@ -13,6 +13,7 @@ import ssl
 import threading
 import time
 import unicodedata
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from email import policy
@@ -35,6 +36,9 @@ HEADER_FIELDS = "FROM TO CC SUBJECT DATE MESSAGE-ID"
 SPECIAL_USE_FLAGS = {"\\Sent", "\\Drafts", "\\Trash", "\\Junk", "\\Archive", "\\All"}
 # İTÜ's mail server rejects messages over 25 MB; attachments past that make an unsendable draft.
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+# lookup_contact reads the From/To/Cc of this many recent mails per folder (INBOX, Sent).
+CONTACT_SCAN_LIMIT = 2000
+CONTACT_CACHE_SECONDS = 3600
 
 
 class MailError(RuntimeError):
@@ -85,6 +89,12 @@ def turkish_to_ascii(value: str) -> str:
     """Köse -> Kose, Şahin -> Sahin: how Turkish names often appear in mail typed on
     English keyboards or by foreign systems."""
     return value.translate(_TURKISH_ASCII)
+
+
+def fold_for_match(value: str) -> str:
+    """Accent- and case-insensitive form for matching names: "Şahin" and "SAHİN" -> "sahin"."""
+    value = unicodedata.normalize("NFKD", turkish_to_ascii(value))
+    return "".join(c for c in value if not unicodedata.combining(c)).casefold()
 
 
 def _quote(value: str) -> str:
@@ -323,6 +333,7 @@ class MailClient:
             state_dir or os.getenv("ITU_MAIL_STATE_DIR", "~/.itu_mail_state")
         ).expanduser()
         self._lock = threading.Lock()
+        self._contacts: tuple[float, list[dict[str, Any]], int] | None = None
 
     @contextmanager
     def connect(self, credentials: Credentials | None = None) -> Iterator[imaplib.IMAP4_SSL]:
@@ -961,3 +972,61 @@ class MailClient:
             "attachments": attachments,
             "note": "Not sent. Review and send it from webmail.",
         }
+
+    # ---------------------------------------------------------- contacts
+
+    def _contact_index(self, refresh: bool = False) -> tuple[list[dict[str, Any]], int]:
+        """Everyone in the From/To/Cc of recent INBOX and Sent mail, most frequent first.
+        Cached for the life of the process (CONTACT_CACHE_SECONDS)."""
+        if self._contacts and not refresh and time.time() - self._contacts[0] < CONTACT_CACHE_SECONDS:
+            return self._contacts[1], self._contacts[2]
+        credentials = load_credentials()
+        own = (credentials.username if "@" in credentials.username else f"{credentials.username}@itu.edu.tr").lower()
+        counts: Counter[str] = Counter()
+        names: dict[str, Counter[str]] = {}
+        spelled: dict[str, str] = {}
+        scanned = 0
+        with self.connect() as conn:
+            sent = self._special_folder(conn, "\\Sent", "Sent")
+            for folder in dict.fromkeys(["INBOX", sent]):
+                try:
+                    self._select(conn, folder)
+                except MailError:
+                    continue
+                uids = sorted(self._search_uids(conn, ["ALL"], None), key=int)[-CONTACT_SCAN_LIMIT:]
+                for start in range(0, len(uids), 500):
+                    _, data = conn.uid(
+                        "FETCH", ",".join(uids[start : start + 500]), "(UID BODY.PEEK[HEADER.FIELDS (FROM TO CC)])"
+                    )
+                    for _, literal in _group_fetch(data):
+                        scanned += 1
+                        msg = email.message_from_bytes(literal, policy=policy.default)
+                        pairs = _addresses(_header(msg, "From"), _header(msg, "To"), _header(msg, "Cc"))
+                        for name, addr in pairs:
+                            key = addr.lower()
+                            if "@" not in key or key == own:
+                                continue
+                            counts[key] += 1
+                            spelled.setdefault(key, addr)
+                            name = name.strip().strip("'\"").strip()
+                            if name and name.lower() != key:
+                                names.setdefault(key, Counter())[name] += 1
+        contacts = []
+        for key, count in counts.most_common():
+            name = names[key].most_common(1)[0][0] if key in names else ""
+            contacts.append({"name": name, "address": spelled[key], "count": count})
+        self._contacts = (time.time(), contacts, scanned)
+        return contacts, scanned
+
+    def lookup_contact(self, name: str, limit: int = 10, refresh: bool = False) -> dict[str, Any]:
+        terms = fold_for_match(name).split()
+        if not terms:
+            raise MailError("Give part of a name or address to look up.")
+        limit = max(1, min(limit, 50))
+        contacts, scanned = self._contact_index(refresh)
+        matches = []
+        for contact in contacts:
+            haystack = fold_for_match(f"{contact['name']} {contact['address']}")
+            if all(term in haystack for term in terms):
+                matches.append({**contact, "contact": _format_addresses([(contact["name"], contact["address"])])})
+        return {"query": name, "matches": matches[:limit], "total_matches": len(matches), "messages_scanned": scanned}

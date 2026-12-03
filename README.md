@@ -11,6 +11,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - `search_messages` with `folder="*"` searches every selectable folder at once; results are merged newest first, each with its `folder`, and `limit` applies to the combined list
 - A Turkish search term is also searched in its ASCII spelling (`Köse` → `Kose`, `Bilgisayarlı` → `Bilgisayarli`) and the hits are merged, since many mails spell names without Turkish letters
 - `get_message`: read a message as text, with its attachment list. Doesn't mark it as read.
+- `lookup_contact`: finds an address by (part of) a name, accent-insensitive (`sahin` finds `Şahin`), from the From/To/Cc of the latest ~2000 mails in INBOX and Sent, most frequent first. Cached for an hour per server process
 - `download_attachment`: saves to `~/.itu_mail_state/attachments/<uid>/`
 - `create_folder`, `move_message`, `rename_folder`, `delete_folder`, `flag_message`: organise mail
 - `mark_as_read`, `save_draft`, `update_draft`, `delete_draft`: only when `ITU_MAIL_ENABLE_WRITE=1` is set
