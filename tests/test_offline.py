@@ -713,3 +713,56 @@ def test_search_mixed_non_ascii_variant_stays_literal(box):
     box.search(subject="Café Ayşe")
     searches = [c for c in box.fake.calls if c[0] == "SEARCH"]
     assert [s[3] for s in searches] == ["Café Ayşe".encode(), "Café Ayse".encode()]
+
+
+# ---------------------------------------------------------------- lookup_contact
+
+
+def _contacts_box(box):
+    box.fake.add("INBOX", _mail("A", frm="Ali Öğretmen <ali@itu.edu.tr>", cc="Ayşe Hoca <ayse.h@itu.edu.tr>"))
+    box.fake.add("INBOX", _mail("B", frm="Ali Öğretmen <ali@itu.edu.tr>"))
+    box.fake.add("INBOX", _mail("C", frm="ali@itu.edu.tr"))
+    box.fake.add("INBOX", _mail("D", frm='"Hoca, Ayse" <ayse@example.org>'))
+    box.fake.add("Sent", _mail("E", frm="ogr123@itu.edu.tr", to="Ayşe H. <ayse.h@itu.edu.tr>"))
+    box.fake.add("Sent", _mail("F", frm="ogr123@itu.edu.tr", to="Ayşe <Ayse.H@itu.edu.tr>"))
+
+
+def test_lookup_contact_accent_insensitive_and_ranked(box):
+    _contacts_box(box)
+    result = box.lookup_contact("ayse")
+    assert [(m["address"].lower(), m["count"]) for m in result["matches"]] == [
+        ("ayse.h@itu.edu.tr", 3), ("ayse@example.org", 1)]
+    assert result["matches"][1]["name"] == "Hoca, Ayse"
+    assert result["matches"][1]["contact"] == '"Hoca, Ayse" <ayse@example.org>'
+    assert result["messages_scanned"] == 6
+
+
+def test_lookup_contact_matches_name_parts_and_address(box):
+    _contacts_box(box)
+    ali = box.lookup_contact("ALİ ogretmen")["matches"]
+    assert ali == [{"name": "Ali Öğretmen", "address": "ali@itu.edu.tr", "count": 3,
+                       "contact": "Ali Öğretmen <ali@itu.edu.tr>"}]
+    assert box.lookup_contact("example.org")["matches"][0]["address"] == "ayse@example.org"
+    assert box.lookup_contact("ogr123")["matches"] == []  # never suggests the user's own address
+
+
+def test_lookup_contact_is_cached(box, monkeypatch):
+    _contacts_box(box)
+    box.lookup_contact("ayse")
+    fetches = len([c for c in box.fake.calls if c[0] == "FETCH"])
+    box.lookup_contact("öğretmen")
+    assert len([c for c in box.fake.calls if c[0] == "FETCH"]) == fetches
+    box.fake.add("INBOX", _mail("G", frm="Yeni Kişi <yeni@itu.edu.tr>"))
+    assert box.lookup_contact("yeni")["matches"] == []
+    assert box.lookup_contact("yeni", refresh=True)["matches"][0]["address"] == "yeni@itu.edu.tr"
+
+
+def test_lookup_contact_scans_only_recent_mail(box, monkeypatch):
+    monkeypatch.setattr(imap_client, "CONTACT_SCAN_LIMIT", 1)
+    _contacts_box(box)
+    assert box.lookup_contact("ayse")["messages_scanned"] == 2  # newest of INBOX and of Sent
+
+
+def test_lookup_contact_rejects_empty_query(box):
+    with pytest.raises(MailError):
+        box.lookup_contact("  ")
