@@ -1095,3 +1095,32 @@ def test_trash_origins_are_capped(trash_box, monkeypatch):
         uid = trash_box.fake.add("INBOX", _mail(f"M{i}", msgid=f"<m{i}@itu.edu.tr>"))
         trash_box.trash_messages([uid])
     assert list(trash_box._load_origins()) == ["<m1@itu.edu.tr>", "<m2@itu.edu.tr>"]
+
+
+def test_credentials_fall_back_to_system_keyring(monkeypatch):
+    import sys
+    import types
+
+    from itu_mail_mcp import credentials
+
+    fake = types.ModuleType("keyring")
+    fake.get_password = lambda service, user: "secret" if (service, user) == ("itu-mail-mcp", "kuzun23") else None
+    monkeypatch.setitem(sys.modules, "keyring", fake)
+    monkeypatch.setattr(credentials, "_keychain_password", lambda username: None)
+    monkeypatch.setenv("ITU_MAIL_USERNAME", "kuzun23")
+    monkeypatch.delenv("ITU_MAIL_PASSWORD", raising=False)
+    creds = credentials.load_credentials()
+    assert (creds.password, creds.source) == ("secret", "keyring")
+
+
+def test_credentials_skip_keyring_when_not_installed(monkeypatch):
+    import sys
+
+    from itu_mail_mcp import credentials
+
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    monkeypatch.setattr(credentials, "_keychain_password", lambda username: None)
+    monkeypatch.setenv("ITU_MAIL_USERNAME", "kuzun23")
+    monkeypatch.setenv("ITU_MAIL_PASSWORD", "from-env")
+    creds = credentials.load_credentials()
+    assert (creds.password, creds.source) == ("from-env", "env")
