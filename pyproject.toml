@@ -10,7 +10,10 @@ readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "Nurettin Alper Kuzu"}]
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.2", "beautifulsoup4"]
+dependencies = ["mcp>=1.2,<2", "beautifulsoup4"]
+
+[project.optional-dependencies]
+keyring = ["keyring"]
 
 [project.scripts]
 itu-mail-mcp = "itu_mail_mcp.server:main"

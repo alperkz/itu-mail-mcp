@@ -27,7 +27,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 ## Security
 
 - The host is hardcoded (`imap.itu.edu.tr:993`, TLS), so your password can't be sent anywhere else.
-- The password lives in the macOS Keychain, not in a config file. `ITU_MAIL_PASSWORD` works as a fallback, but then it sits in plain text in your MCP config.
+- The password lives in the macOS Keychain (on Linux, the system keyring), not in a config file. `ITU_MAIL_PASSWORD` works as a fallback, but then it sits in plain text in your MCP config.
 - There is no send tool. `save_draft` puts a draft in Drafts and you send it yourself from webmail.
 - Nothing deletes mail: `trash_message` only moves it to Trash, and emptying Trash is left to you. `delete_folder` only deletes empty folders. INBOX and system folders (Sent, Drafts, Trash, Junk) can't be renamed or deleted.
 - Attachments are always saved under the state dir with `0600` permissions; file names from the mail can't escape that folder.
@@ -35,7 +35,7 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 
 ## Setup
 
-macOS, Python 3.10+.
+macOS or Linux, Python 3.10+.
 
 ```bash
 pip install --user -e .
@@ -44,6 +44,16 @@ claude mcp add itu-mail -s user -e ITU_MAIL_USERNAME=<your-itu-username> -- itu-
 ```
 
 The second command asks for your İTÜ password and stores it in the Keychain. If `itu-mail-mcp` isn't on your PATH, use the full path (e.g. `~/Library/Python/3.11/bin/itu-mail-mcp`).
+
+On Linux (GNOME Keyring or another Secret Service), install with the `keyring` extra and store the password there:
+
+```bash
+pip install -e ".[keyring]"
+keyring set itu-mail-mcp <your-itu-username>
+claude mcp add itu-mail -s user -e ITU_MAIL_USERNAME=<your-itu-username> -- itu-mail-mcp
+```
+
+`keyring set` asks for the password and stores it in the keyring. Without the `keyring` package the server falls back to `ITU_MAIL_PASSWORD`.
 
 ## Extra: mail-sorter
 
