@@ -47,27 +47,43 @@ def save_state(state: dict) -> None:
 
 
 def process_new(watcher: MailClient, mover: MailClient, conn: imaplib.IMAP4_SSL, state: dict) -> None:
+    """Sort mail past state["last_uid"], saving progress after every batch.
+
+    A flaky server can carry out a move and still time out before it answers. The retry
+    after reconnecting then starts after the last finished batch, and move_messages does
+    not copy mail again whose copy is already in the destination.
+    """
     last_uid = state["last_uid"]
     # "N:*" always returns the highest UID, even when it is below N.
-    uids = [u for u in watcher._search_uids(conn, ["UID", f"{last_uid + 1}:*"], None) if int(u) > last_uid]
+    uids = sorted(
+        (u for u in watcher._search_uids(conn, ["UID", f"{last_uid + 1}:*"], None) if int(u) > last_uid), key=int
+    )
     if not uids:
         return
     rules = load_rules()
-    groups: dict[str, list[str]] = defaultdict(list)
     for i in range(0, len(uids), FETCH_BATCH):
-        for summary in watcher._fetch_summaries(conn, uids[i : i + FETCH_BATCH]):
+        batch = uids[i : i + FETCH_BATCH]
+        groups: dict[str, list[str]] = defaultdict(list)
+        for summary in watcher._fetch_summaries(conn, batch):
             rule = classify(summary, rules)
             if rule:
                 groups[rule["folder"]].append(summary["uid"])
-    for folder, folder_uids in groups.items():
-        for i in range(0, len(folder_uids), MOVE_BATCH):
-            mover.move_messages(folder_uids[i : i + MOVE_BATCH], FOLDER, folder)
-        log.info("%d yeni mail → %s", len(folder_uids), folder)
-    kept = len(uids) - sum(len(v) for v in groups.values())
-    if kept:
-        log.info("%d yeni mail INBOX'ta kaldı", kept)
-    state["last_uid"] = max(int(u) for u in uids)
-    save_state(state)
+        for folder, folder_uids in groups.items():
+            for j in range(0, len(folder_uids), MOVE_BATCH):
+                result = mover.move_messages(folder_uids[j : j + MOVE_BATCH], FOLDER, folder)
+                if result.get("already_in_destination"):
+                    log.warning(
+                        "%d mail %s klasöründe zaten vardı (yarım kalmış taşıma); ikinci kopya yapılmadı",
+                        len(result["already_in_destination"]), folder,
+                    )
+                if result.get("left_in_source"):
+                    log.warning("%d mail INBOX'ta bırakıldı: %s", len(result["left_in_source"]), result.get("note"))
+            log.info("%d yeni mail → %s", len(folder_uids), folder)
+        kept = len(batch) - sum(len(v) for v in groups.values())
+        if kept:
+            log.info("%d yeni mail INBOX'ta kaldı", kept)
+        state["last_uid"] = int(batch[-1])
+        save_state(state)
 
 
 def idle(conn: imaplib.IMAP4_SSL, timeout: float) -> bool:

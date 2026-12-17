@@ -379,6 +379,7 @@ def test_save_draft_rejects_attachments_over_limit(drafts, tmp_path, monkeypatch
 import email as _email
 import re as _re
 from email.policy import compat32
+from email.utils import parsedate_to_datetime
 
 
 def _unquote(value: str) -> str:
@@ -395,6 +396,25 @@ def _raw_params(header) -> str:
         if key:
             pairs.append('"%s" "%s"' % (key.upper(), value.strip().strip('"')))
     return "(" + " ".join(pairs) + ")" if pairs else "NIL"
+
+
+def _internaldate(raw) -> str:
+    """INTERNALDATE as the fake server reports it: the Date header, so copies keep it."""
+    try:
+        when = parsedate_to_datetime(_email.message_from_bytes(raw, policy=compat32)["Date"])
+    except (TypeError, ValueError):
+        return "01-Jan-2026 00:00:00 +0000"
+    return when.strftime("%d-%b-%Y %H:%M:%S %z")
+
+
+def _in_uid_set(uid, spec, star):
+    """IMAP sequence-set test: "3,7:9,12:*"; "*" is the highest uid, so "N:*" always
+    includes it, even when it is below N (as on a real server)."""
+    for piece in spec.split(","):
+        bounds = [star if b == "*" else int(b) for b in piece.split(":")]
+        if min(bounds) <= int(uid) <= max(bounds):
+            return True
+    return False
 
 
 def _fake_bodystructure(part) -> str:
@@ -472,6 +492,7 @@ class FakeMailbox:
         self.calls.append((command, self.selected, args, literal))
         box = self.boxes[self.selected]
         if command == "SEARCH":
+            self.star = max((int(u) for u in box), default=0)
             tokens = list(args)
             if tokens[:2] == ["CHARSET", "UTF-8"]:
                 tokens = tokens[2:]
@@ -497,8 +518,8 @@ class FakeMailbox:
                     data = "".join(f"{k}: {v}\r\n" for k, v in parsed.items() if k.upper() in names).encode() + b"\r\n"
                 else:
                     data = raw
-                meta = b"1 (UID %s FLAGS (%s) RFC822.SIZE %d BODY[] {%d}" % (
-                    uid.encode(), " ".join(sorted(flags)).encode(), len(raw), len(data))
+                meta = b'1 (UID %s FLAGS (%s) RFC822.SIZE %d INTERNALDATE "%s" BODY[] {%d}' % (
+                    uid.encode(), " ".join(sorted(flags)).encode(), len(raw), _internaldate(raw).encode(), len(data))
                 out += [(meta, data), b")"]
             return "OK", out
         if command == "STORE":
@@ -543,8 +564,8 @@ class FakeMailbox:
                 return lambda raw, flags, uid: len(raw) > size
             return lambda raw, flags, uid: len(raw) < size
         if key == "UID":
-            wanted = set(tokens.pop(0).split(","))
-            return lambda raw, flags, uid: uid in wanted
+            spec, star = tokens.pop(0), self.star
+            return lambda raw, flags, uid: _in_uid_set(uid, spec, star)
         if key == "OR":
             a, b = self._criterion(tokens, literal), self._criterion(tokens, literal)
             return lambda raw, flags, uid: a(raw, flags, uid) or b(raw, flags, uid)
@@ -587,7 +608,13 @@ def box(tmp_path, monkeypatch):
 
     @contextmanager
     def connect(credentials=None):
-        yield fake
+        # The real connect() holds a non-reentrant lock: a nested connect would hang.
+        if not c._lock.acquire(blocking=False):
+            raise AssertionError("connect() called while a connection is open")
+        try:
+            yield fake
+        finally:
+            c._lock.release()
 
     monkeypatch.setattr(c, "connect", connect)
     monkeypatch.setattr(imap_client, "load_credentials", lambda: imap_client.Credentials("ogr123", "x", "env"))
@@ -1124,3 +1151,173 @@ def test_credentials_skip_keyring_when_not_installed(monkeypatch):
     monkeypatch.setenv("ITU_MAIL_PASSWORD", "from-env")
     creds = credentials.load_credentials()
     assert (creds.password, creds.source) == ("from-env", "env")
+
+
+# ------------------------------------------------- server did it, reply was lost
+
+
+def _lose_reply_once(box, monkeypatch, command, server_does=None):
+    """The next `command` gets no answer (a read timeout), after the server ran
+    `server_does(*args)`: a slow server that does the work but never confirms it."""
+    fake, original = box.fake, box.fake.uid
+    lost = []
+
+    def uid(cmd, *args):
+        if cmd == command and not lost:
+            lost.append(args)
+            if server_does:
+                server_does(*args)
+            raise TimeoutError("The read operation timed out")
+        return original(cmd, *args)
+
+    monkeypatch.setattr(fake, "uid", uid)
+    return lost
+
+
+def _copy_only(fake):
+    """A MOVE cut off half way: the copies are in the destination, the originals still here."""
+    def run(uid_set, target):
+        for uid in uid_set.split(","):
+            raw, flags = fake.boxes[fake.selected][uid]
+            fake.add(decode_mutf7(_unquote(target)), raw, flags)
+    return run
+
+
+def _whole_move(fake):
+    def run(uid_set, target):
+        for uid in uid_set.split(","):
+            raw, flags = fake.boxes[fake.selected].pop(uid)
+            fake.add(decode_mutf7(_unquote(target)), raw, flags)
+    return run
+
+
+def _subjects(box, folder):
+    return sorted(box.fake.message(folder, uid)["Subject"] for uid in box.fake.boxes[folder])
+
+
+@pytest.mark.parametrize("server_did", [_copy_only, _whole_move])
+def test_move_retried_after_lost_reply_leaves_one_copy(box, monkeypatch, server_did):
+    box.fake.noselect.clear()
+    a = box.fake.add("INBOX", _mail("Duyuru A", msgid="<a@itu.edu.tr>"))
+    b = box.fake.add("INBOX", _mail("Duyuru B", msgid="<b@itu.edu.tr>"))
+    _lose_reply_once(box, monkeypatch, "MOVE", server_did(box.fake))
+    with pytest.raises(TimeoutError):
+        box.move_messages([a, b], "INBOX", "Dersler")
+
+    result = box.move_messages([a, b], "INBOX", "Dersler")  # the caller's retry
+    assert _subjects(box, "Dersler") == ["Duyuru A", "Duyuru B"]
+    assert not box.fake.boxes["INBOX"]
+    if server_did is _copy_only:
+        assert result["moved"] == [a, b] and result["already_in_destination"] == [a, b]
+        assert not [c for c in box.fake.calls if c[0] == "MOVE"]  # finished by removing the originals
+    else:
+        assert result["moved"] == [] and result["not_found"] == [a, b]
+
+
+def test_move_after_partial_copy_moves_only_the_rest(box, monkeypatch):
+    box.fake.noselect.clear()
+    a = box.fake.add("INBOX", _mail("A", msgid="<a@itu.edu.tr>"))
+    b = box.fake.add("INBOX", _mail("B", msgid="<b@itu.edu.tr>"))
+    box.fake.add("Dersler", box.fake.boxes["INBOX"][a][0])  # only A got there before the cut
+    result = box.move_messages([a, b], "INBOX", "Dersler")
+    assert result["already_in_destination"] == [a] and result["moved"] == [a, b]
+    assert _subjects(box, "Dersler") == ["A", "B"] and not box.fake.boxes["INBOX"]
+    assert [c[2][0] for c in box.fake.calls if c[0] == "MOVE"] == [b]
+
+
+def test_move_same_message_id_but_different_mail_still_moves(box):
+    box.fake.noselect.clear()
+    box.fake.add("Dersler", _mail("Eski", msgid="<same@itu.edu.tr>", body="başka bir gövde, başka boyut"))
+    a = box.fake.add("INBOX", _mail("Yeni", msgid="<same@itu.edu.tr>"))
+    result = box.move_messages([a], "INBOX", "Dersler")
+    assert "already_in_destination" not in result and result["moved"] == [a]
+    assert _subjects(box, "Dersler") == ["Eski", "Yeni"]
+
+
+def test_move_without_message_id_moves_as_before(box):
+    box.fake.noselect.clear()
+    a = box.fake.add("INBOX", _mail("Kimliksiz"))
+    assert box.move_messages([a], "INBOX", "Dersler")["moved"] == [a]
+    assert _subjects(box, "Dersler") == ["Kimliksiz"]
+
+
+def test_move_without_uidplus_never_copies_twice(box):
+    box.fake.noselect.clear()
+    box.fake.caps = "IMAP4rev1 MOVE"
+    a = box.fake.add("INBOX", _mail("A", msgid="<a@itu.edu.tr>"))
+    box.fake.add("Dersler", box.fake.boxes["INBOX"][a][0])
+    result = box.move_messages([a], "INBOX", "Dersler")
+    assert result["left_in_source"] == [a] and result["moved"] == [] and "note" in result
+    assert _subjects(box, "Dersler") == ["A"] and a in box.fake.boxes["INBOX"]
+    assert not {"MOVE", "STORE", "EXPUNGE"} & {c[0] for c in box.fake.calls}
+
+
+def test_trash_retried_after_lost_reply_leaves_one_copy(trash_box, monkeypatch):
+    a = trash_box.fake.add("INBOX", _mail("Reklam", msgid="<ad@x.com>"))
+    _lose_reply_once(trash_box, monkeypatch, "MOVE", _copy_only(trash_box.fake))
+    with pytest.raises(TimeoutError):
+        trash_box.trash_messages([a])
+    assert trash_box.trash_messages([a])["trashed"] == [a]
+    assert _subjects(trash_box, "Trash") == ["Reklam"] and not trash_box.fake.boxes["INBOX"]
+    assert trash_box._load_origins() == {"<ad@x.com>": "INBOX"}
+
+
+def _lose_append_reply(box, monkeypatch, stored=True):
+    fake, original = box.fake, box.fake.append
+
+    def append(mailbox, flags, date_time, message):
+        monkeypatch.setattr(fake, "append", original)  # only the first APPEND
+        if stored:
+            original(mailbox, flags, date_time, message)
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(fake, "append", append)
+
+
+def test_save_draft_lost_reply_but_saved_reports_it_once(box, monkeypatch):
+    _lose_append_reply(box, monkeypatch, stored=True)
+    result = box.save_draft("a@example.edu", "Konu", "Metin")
+    assert list(box.fake.boxes["Drafts"]) == [result["uid"]]
+    assert result["saved_to"] == "Drafts" and "recovered" in result
+    assert box.fake.message("Drafts", result["uid"])["Subject"] == "Konu"
+
+
+def test_save_draft_lost_reply_and_not_saved_is_an_error(box, monkeypatch):
+    _lose_append_reply(box, monkeypatch, stored=False)
+    with pytest.raises(MailError, match="nothing was saved"):
+        box.save_draft("a@example.edu", "Konu", "Metin")
+    assert not box.fake.boxes["Drafts"]
+
+
+def test_save_draft_lost_reply_and_server_gone_says_check_first(box, monkeypatch):
+    _lose_append_reply(box, monkeypatch, stored=True)
+    real_connect = box.connect
+    attempts = []
+
+    @contextmanager
+    def connect(credentials=None):
+        attempts.append(1)
+        if len(attempts) > 1:
+            raise MailError("Cannot reach imap.itu.edu.tr: timed out")
+        with real_connect() as conn:
+            yield conn
+
+    monkeypatch.setattr(box, "connect", connect)
+    with pytest.raises(MailError, match="list_drafts"):
+        box.save_draft("a@example.edu", "Konu", "Metin")
+
+
+def test_update_draft_lost_reply_but_saved_replaces_once(box, monkeypatch):
+    old = _reply_draft(box)
+    _lose_append_reply(box, monkeypatch, stored=True)
+    result = box.update_draft(old, body="Son hali")
+    assert list(box.fake.boxes["Drafts"]) == [result["uid"]] and result["replaced_uid"] == old
+    assert box.fake.message("Drafts", result["uid"]).get_body(("plain",)).get_content().strip() == "Son hali"
+
+
+def test_update_draft_lost_reply_and_not_saved_keeps_old(box, monkeypatch):
+    old = _reply_draft(box)
+    _lose_append_reply(box, monkeypatch, stored=False)
+    with pytest.raises(MailError, match="nothing was saved"):
+        box.update_draft(old, body="Son hali")
+    assert list(box.fake.boxes["Drafts"]) == [old]

@@ -64,6 +64,10 @@ class MailError(RuntimeError):
     pass
 
 
+class _AppendUnconfirmed(MailError):
+    """The connection failed during an APPEND: the server may have stored the message anyway."""
+
+
 # --------------------------------------------------------------- modified UTF-7
 
 
@@ -367,6 +371,14 @@ def _iso_date(raw: str) -> str | None:
         return raw
 
 
+def _internal_date(raw: str) -> datetime | str:
+    """An IMAP INTERNALDATE ("02-Mar-2026 09:15:00 +0300") as a comparable time."""
+    try:
+        return datetime.strptime(raw.strip(), "%d-%b-%Y %H:%M:%S %z")
+    except ValueError:
+        return raw
+
+
 def _html_to_text(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style", "head"]):
@@ -507,6 +519,13 @@ def _add_attachments(msg: EmailMessage, files: list[dict[str, Any]]) -> None:
 
 def _attachment_summary(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"filename": f["filename"], "size": f["size"], "content_type": f["content_type"]} for f in files]
+
+
+def _old_draft_kept(uid: str, new_uid: str | None, exc: Exception) -> str:
+    return (
+        f"Saved the edited draft (uid {new_uid}) but could not remove the old one (uid {uid}): {exc}. "
+        "Do not run update_draft again; remove the old one with delete_draft."
+    )
 
 
 # ------------------------------------------------------------------- client
@@ -903,24 +922,47 @@ class MailClient:
         return self._special_folder(conn, "\\Drafts", "Drafts")
 
     def _append_draft(self, conn: imaplib.IMAP4_SSL, drafts: str, msg: EmailMessage) -> str | None:
-        """APPEND msg to drafts; returns its uid when the server reports it (UIDPLUS)."""
-        status, data = conn.append(
-            _quote(encode_mutf7(drafts)),
-            "(\\Draft \\Seen)",
-            imaplib.Time2Internaldate(time.time()),
-            msg.as_bytes(),
-        )
-        if status != "OK":
-            raise MailError(f"Could not save draft: {data}")
-        match = re.search(rb"APPENDUID \d+ (\d+)", b" ".join(d for d in data if isinstance(d, bytes)))
-        if match:
-            return match.group(1).decode()
-        # No UIDPLUS: look the draft up by its fresh Message-ID.
-        status, _ = conn.select(_quote(encode_mutf7(drafts)), readonly=True)
-        if status != "OK":
-            return None
-        uids = self._search_uids(conn, ["HEADER", "Message-ID", _quote(msg["Message-ID"])], None)
-        return uids[-1] if uids else None
+        """APPEND msg to drafts; returns its uid when the server reports it (UIDPLUS).
+        Raises _AppendUnconfirmed if the connection fails once the APPEND is under way."""
+        try:
+            status, data = conn.append(
+                _quote(encode_mutf7(drafts)),
+                "(\\Draft \\Seen)",
+                imaplib.Time2Internaldate(time.time()),
+                msg.as_bytes(),
+            )
+            if status != "OK":
+                raise MailError(f"Could not save draft: {data}")
+            match = re.search(rb"APPENDUID \d+ (\d+)", b" ".join(d for d in data if isinstance(d, bytes)))
+            if match:
+                return match.group(1).decode()
+            # No UIDPLUS: look the draft up by its fresh Message-ID.
+            status, _ = conn.select(_quote(encode_mutf7(drafts)), readonly=True)
+            if status != "OK":
+                return None
+            uids = self._search_uids(conn, ["HEADER", "Message-ID", _quote(msg["Message-ID"])], None)
+            return uids[-1] if uids else None
+        except (OSError, imaplib.IMAP4.abort) as exc:
+            raise _AppendUnconfirmed(str(exc)) from exc
+
+    def _confirm_append(self, msg: EmailMessage, exc: _AppendUnconfirmed) -> tuple[str, str]:
+        """After an APPEND without an answer, look in Drafts on a new connection: a server
+        can store the draft and still time out. Returns (drafts folder, uid) if it is there;
+        raises if it is not, or if Drafts cannot be checked."""
+        try:
+            with self.connect() as conn:
+                drafts = self._drafts_folder(conn)
+                self._select(conn, drafts)
+                uids = self._search_uids(conn, ["HEADER", "Message-ID", _quote(msg["Message-ID"])], None)
+        except (MailError, OSError, imaplib.IMAP4.error) as again:
+            raise MailError(
+                f"Saving the draft got no answer from the server ({exc}), and Drafts could not be "
+                f"checked afterwards ({again}). It may have been saved anyway: look with list_drafts "
+                "before saving it again."
+            ) from again
+        if not uids:
+            raise MailError(f"Saving the draft failed ({exc}); it is not in {drafts!r}, so nothing was saved.")
+        return drafts, uids[-1]
 
     def create_folder(self, name: str, parent: str | None = None) -> dict[str, Any]:
         name = name.strip()
@@ -993,7 +1035,46 @@ class MailClient:
             conn.subscribe(new_box)
         return {"renamed": name, "to": new_name}
 
+    def _copy_keys(self, conn: imaplib.IMAP4_SSL, uids: list[str]) -> dict[str, tuple[str, str, Any]]:
+        """uid -> (Message-ID, size, internal date) in the selected folder. MOVE and COPY keep
+        all three, so two messages with the same key are copies of one mail. Mail without a
+        Message-ID is left out."""
+        if not uids:
+            return {}
+        _, data = conn.uid(
+            "FETCH", ",".join(uids), "(UID RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+        )
+        keys = {}
+        for meta, literal in _group_fetch(data):
+            uid, size = _meta_value(meta, b"UID"), _meta_value(meta, b"RFC822.SIZE")
+            when = re.search(rb'INTERNALDATE "([^"]+)"', meta)
+            own = _MSG_ID_RE.search(_header(email.message_from_bytes(literal, policy=policy.default), "Message-ID"))
+            if uid and size and when and own:
+                keys[uid] = (own.group(), size, _internal_date(when.group(1).decode()))
+        return keys
+
+    def _copies_in(self, conn: imaplib.IMAP4_SSL, folder: str, keys: dict[str, tuple[str, str, Any]]) -> set:
+        """Which of these copy keys are already in `folder` (left selected, read-only)."""
+        self._select(conn, folder)
+        ids = sorted({key[0] for key in keys.values()})
+        hits: set[str] = set()
+        for i in range(0, len(ids), THREAD_IDS_PER_SEARCH):
+            chunk = ids[i : i + THREAD_IDS_PER_SEARCH]
+            hits.update(self._search_uids(conn, _any_of([["HEADER", "Message-ID", _quote(m)] for m in chunk]), None))
+        return set(self._copy_keys(conn, sorted(hits, key=int)).values())
+
+    @staticmethod
+    def _remove_uids(conn: imaplib.IMAP4_SSL, uid_set: str) -> tuple[str, Any]:
+        # UID EXPUNGE (UIDPLUS) removes only these messages, never other \Deleted mail.
+        status, data = conn.uid("STORE", uid_set, "+FLAGS.SILENT", "(\\Deleted)")
+        if status == "OK":
+            status, data = conn.uid("EXPUNGE", uid_set)
+        return status, data
+
     def move_messages(self, uids: list[str], source: str, destination: str) -> dict[str, Any]:
+        """Move mail between folders. Safe to repeat after a dropped connection: mail whose
+        copy is already in the destination (from a move the server did but never confirmed)
+        is not copied again; only its original is removed, which finishes that move."""
         if not uids or not all(uid.isdigit() for uid in uids):
             raise MailError("uids must be a non-empty list of numeric UIDs.")
         if source == destination:
@@ -1001,35 +1082,59 @@ class MailClient:
         with self.connect() as conn:
             if destination not in self._folder_index(conn):
                 raise MailError(f"Destination folder {destination!r} does not exist; create it first.")
-            status, data = conn.select(_quote(encode_mutf7(source)), readonly=False)
-            if status != "OK":
-                raise MailError(f"Cannot open folder {source!r}: {data}")
+            self._select(conn, source, readonly=False)
             present = set(self._search_uids(conn, ["UID", ",".join(uids)], None))
             found = [uid for uid in uids if uid in present]
             missing = [uid for uid in uids if uid not in present]
+            keys = self._copy_keys(conn, found)
+            done: list[str] = []
+            if keys:
+                copied = self._copies_in(conn, destination, keys)
+                done = [uid for uid in found if keys.get(uid) in copied]
+                self._select(conn, source, readonly=False)
+            pending = [uid for uid in found if uid not in done]
             capabilities = self._capabilities(conn)
-            if found:
+            left: list[str] = []
+            if done:
+                if "UIDPLUS" in capabilities:
+                    status, data = self._remove_uids(conn, ",".join(done))
+                    if status != "OK":
+                        raise MailError(f"Already in {destination!r} but could not remove from {source!r}: {data}")
+                else:
+                    left = done  # no way to remove just these; never copy them a second time
+            if pending:
                 target = _quote(encode_mutf7(destination))
-                uid_set = ",".join(found)
+                uid_set = ",".join(pending)
                 if "MOVE" in capabilities:
                     status, data = conn.uid("MOVE", uid_set, target)
                     if status != "OK":
                         raise MailError(f"Move failed: {data}")
                 elif "UIDPLUS" in capabilities:
-                    # UID EXPUNGE removes only these messages, never other \Deleted mail.
                     status, data = conn.uid("COPY", uid_set, target)
                     if status != "OK":
                         raise MailError(f"Copy failed: {data}")
-                    status, data = conn.uid("STORE", uid_set, "+FLAGS.SILENT", "(\\Deleted)")
-                    if status == "OK":
-                        status, data = conn.uid("EXPUNGE", uid_set)
+                    status, data = self._remove_uids(conn, uid_set)
                     if status != "OK":
                         raise MailError(
                             f"Copied to {destination!r} but could not remove from {source!r}: {data}"
                         )
                 else:
                     raise MailError("Server supports neither MOVE nor UIDPLUS; cannot move safely.")
-        return {"from": source, "to": destination, "moved": found, "not_found": missing}
+        result: dict[str, Any] = {
+            "from": source,
+            "to": destination,
+            "moved": [uid for uid in found if uid not in left],
+            "not_found": missing,
+        }
+        if done:
+            result["already_in_destination"] = done
+        if left:
+            result["left_in_source"] = left
+            result["note"] = (
+                f"A copy of these is already in {destination!r}; the server cannot remove only "
+                f"them from {source!r}, so they were left there."
+            )
+        return result
 
     # ------------------------------------------------------------- trash
 
@@ -1221,10 +1326,17 @@ class MailClient:
         msg.set_content(body)
         _add_attachments(msg, files)
 
-        with self.connect() as conn:
-            drafts = self._drafts_folder(conn)
-            uid = self._append_draft(conn, drafts, msg)
+        recovered = False
+        try:
+            with self.connect() as conn:
+                drafts = self._drafts_folder(conn)
+                uid = self._append_draft(conn, drafts, msg)
+        except _AppendUnconfirmed as exc:
+            drafts, uid = self._confirm_append(msg, exc)
+            recovered = True
         result = {"saved_to": drafts, "uid": uid, "to": to, "cc": cc, "subject": subject}
+        if recovered:
+            result["recovered"] = "The server's answer was lost, but the draft is in Drafts (saved once)."
         if files:
             result["attachments"] = _attachment_summary(files)
         if reply_to_uid is not None:
@@ -1245,12 +1357,9 @@ class MailClient:
         return drafts
 
     def _expunge_uid(self, conn: imaplib.IMAP4_SSL, uid: str) -> None:
-        # UID EXPUNGE removes only this message, never other mail already marked \Deleted.
         if "UIDPLUS" not in self._capabilities(conn):
             raise MailError("Server does not support UIDPLUS; cannot delete a single message safely.")
-        status, data = conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
-        if status == "OK":
-            status, data = conn.uid("EXPUNGE", uid)
+        status, data = self._remove_uids(conn, uid)
         if status != "OK":
             raise MailError(f"Could not delete message {uid}: {data}")
 
@@ -1323,12 +1432,25 @@ class MailClient:
             _add_attachments(msg, files)
 
             # New copy first, so a failure never leaves the user without the draft.
-            new_uid = self._append_draft(conn, drafts, msg)
-            self._select(conn, drafts, readonly=False)
             try:
-                self._expunge_uid(conn, uid)
-            except MailError as exc:
-                raise MailError(f"Saved the edited draft (uid {new_uid}) but could not remove the old one: {exc}") from exc
+                new_uid, lost = self._append_draft(conn, drafts, msg), None
+            except _AppendUnconfirmed as exc:
+                new_uid, lost = None, exc
+            if lost is None:
+                try:
+                    self._select(conn, drafts, readonly=False)
+                    self._expunge_uid(conn, uid)
+                except (MailError, OSError, imaplib.IMAP4.error) as exc:
+                    raise MailError(_old_draft_kept(uid, new_uid, exc)) from exc
+        if lost is not None:
+            # The edited copy may be stored even though the answer was lost: never save it twice.
+            drafts, new_uid = self._confirm_append(msg, lost)
+            try:
+                with self.connect() as conn:
+                    self._select(conn, drafts, readonly=False)
+                    self._expunge_uid(conn, uid)
+            except (MailError, OSError, imaplib.IMAP4.error) as exc:
+                raise MailError(_old_draft_kept(uid, new_uid, exc)) from exc
 
         attachments = [
             {"filename": name, "size": len(part.get_payload(decode=True) or b""), "content_type": part.get_content_type()}

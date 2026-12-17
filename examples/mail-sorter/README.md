@@ -3,7 +3,7 @@
 A small script on top of `itu_mail_mcp.imap_client` that I use to keep my İTÜ inbox clean. It moves mail into folders by simple rules (subject / sender name / sender address contains ...).
 
 - `sort_mail.py`: sorts what's already in INBOX. Dry run by default, add `--apply` to actually move.
-- `watch_mail.py`: stays connected with IMAP IDLE and sorts new mail as it arrives. It remembers the last UID it saw, so mail that came in while it was off gets sorted on the next start. `--once` runs a single pass and exits.
+- `watch_mail.py`: stays connected with IMAP IDLE and sorts new mail as it arrives. It remembers the last UID it saw, so mail that came in while it was off gets sorted on the next start. Progress is saved after every batch, and moves are safe to retry (see Security in the top-level README), so a dropped connection never leaves two copies of a mail. `--once` runs a single pass and exits.
 
 ## Usage
 

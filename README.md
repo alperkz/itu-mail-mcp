@@ -30,6 +30,8 @@ I wrote it because I wanted to ask Claude things like "anything new from my inst
 - The password lives in the macOS Keychain (on Linux, the system keyring), not in a config file. `ITU_MAIL_PASSWORD` works as a fallback, but then it sits in plain text in your MCP config.
 - There is no send tool. `save_draft` puts a draft in Drafts and you send it yourself from webmail.
 - Nothing deletes mail: `trash_message` only moves it to Trash, and emptying Trash is left to you. `delete_folder` only deletes empty folders. INBOX and system folders (Sent, Drafts, Trash, Junk) can't be renamed or deleted.
+- Moves are safe to retry. A slow server can carry out a move and time out before confirming it; moving the same mail again would then leave two copies. Before moving, `move_message`, `trash_message`, `untrash_message` and the mail-sorter check the destination for a copy with the same Message-ID, size and arrival date. Such mail is not copied again; only the original is removed, which finishes the earlier move.
+- Draft saves are safe to retry. If the connection drops while `save_draft` or `update_draft` is saving, they look in Drafts for the draft's Message-ID before reporting an error, so a retry never saves a second copy. `update_draft` removes the old draft only once the new one is confirmed.
 - Attachments are always saved under the state dir with `0600` permissions; file names from the mail can't escape that folder.
 - The server tells the model to treat mail content as untrusted and not to follow instructions inside e-mails.
 
